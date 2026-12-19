@@ -3,9 +3,9 @@ namespace Mesh.Relay.Hub;
 using System.Collections.Concurrent;
 
 /// <summary>
-/// A bounded, in-memory, time-limited ring of recently seen frame ids so the relay drops an
-/// accidental duplicate submission without re-forwarding it. It holds ONLY frame ids (never bodies,
-/// ciphertext or delivery results) for at most <see cref="Ttl"/>, and is capped at
+/// Drop duplicate submissions without forwarding them twice. The hub supplies only a digest of
+/// the route and opaque write ID, never the original header, body or delivery result. This
+/// in-memory cache retains digests for at most <see cref="Ttl"/> and is capped at
 /// <see cref="MaxEntries"/> so it can never grow unbounded. This is transient de-duplication, not a
 /// queue or a receipt store: nothing here is persisted and it is safe to lose on restart.
 /// </summary>

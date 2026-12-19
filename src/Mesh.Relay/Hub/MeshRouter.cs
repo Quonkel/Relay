@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using Mesh.Relay.RateLimiting;
 using Microsoft.AspNetCore.SignalR;
 using Mesh.Relay.Backplane;
 using Mesh.Relay.Push;
@@ -19,11 +21,12 @@ namespace Mesh.Relay.Hub;
 /// This is the deliberate alternative to a broadcast backplane: presence lookup plus a per-node
 /// forward keeps Redis load proportional to delivered frames, so the relay scales by adding replicas.
 /// </summary>
-public sealed class MeshRouter(
+public sealed partial class MeshRouter(
     IHubContext<MeshHub> hub,
     ConnectionRegistry registry,
     IBackplane backplane,
     RelayMetrics metrics,
+    SyncBandwidth sync,
     ILogger<MeshRouter> logger
 #if MESH_TEST_RELAY_FAULTS
     ,
@@ -48,13 +51,15 @@ public sealed class MeshRouter(
     /// <c>On&lt;OnlineRelayDelivery&gt;(Deliver, ...)</c> handler binds exactly. When
     /// <paramref name="toDevice"/> is set, delivery is restricted to that one device. Each send is
     /// gated by the connection's bounded outbound buffer so a slow consumer cannot grow unbounded.
-    /// Returns the number of local sockets the frame reached.
+    /// Returns a pacing hint when the account has insufficient credit to forward a copy.
     /// </summary>
-    public async Task<int> DeliverLocalAsync(
+    private async Task<OnlineRelaySendResult> DeliverLocalAsync(
         string handle,
         OnlineRelayDelivery delivery,
         string? toDevice = null,
-        string? excludeConnectionId = null)
+        string? excludeConnectionId = null,
+        CancellationToken ct = default,
+        bool streaming = false)
     {
         var normalized = Normalize(handle);
 #if MESH_TEST_RELAY_FAULTS
@@ -67,7 +72,8 @@ public sealed class MeshRouter(
             LiveFaultStore.OnlineFrameKind,
             delivery.FrameId);
         if (fault is not null)
-            return fault.Mode == LiveFaultMode.SuccessDropBeforeDestination ? 1 : 0;
+            return fault.Mode == LiveFaultMode.SuccessDropBeforeDestination
+                ? new(true, OnlineRelaySendCodes.Delivered) : new(false, OnlineRelaySendCodes.NotOnline);
 #endif
 
         var conns = toDevice is not null
@@ -75,7 +81,10 @@ public sealed class MeshRouter(
             : registry.ConnectionsFor(normalized);
         if (excludeConnectionId is not null)
             conns = conns.Where(c => !string.Equals(c, excludeConnectionId, StringComparison.Ordinal)).ToArray();
-        if (conns.Count == 0) return 0;
+        if (conns.Count == 0) return new(false, OnlineRelaySendCodes.NotOnline);
+        var budget = await sync.ForAsync(normalized, ct).ConfigureAwait(false);
+        var bytes = Encoding.UTF8.GetByteCount(delivery.Ciphertext);
+        OnlineRelaySendResult? throttled = null;
 
         var delivered = 0;
         foreach (var connectionId in conns)
@@ -85,7 +94,26 @@ public sealed class MeshRouter(
             if (!state.TryReserveOutbound()) continue; // bounded buffer full: drop, sender may retry
             try
             {
-                await hub.Clients.Client(connectionId).SendAsync(OnlineRelayMethods.Deliver, delivery);
+                while (budget.Reserve(delivery.FromDevice, bytes) is { } retry)
+                {
+                    if (!streaming || bytes > budget.Policy.EffectiveBytesPerSecond)
+                    {
+                        throttled = retry;
+                        break;
+                    }
+                    await Task.Delay(retry.RetryAfterMs!.Value, ct);
+                }
+                if (throttled is not null) break;
+                try
+                {
+                    await hub.Clients.Client(connectionId).SendAsync(OnlineRelayMethods.Deliver, delivery, ct);
+                }
+                catch
+                {
+                    budget.Refund(bytes);
+                    throw;
+                }
+                budget.Delivered(bytes);
                 delivered++;
             }
             finally
@@ -93,7 +121,31 @@ public sealed class MeshRouter(
                 state.ReleaseOutbound();
             }
         }
-        return delivered;
+        return delivered > 0 ? new(true, OnlineRelaySendCodes.Delivered, WriteBytes: budget.WriteBytes)
+            : throttled ?? new(false, OnlineRelaySendCodes.NotOnline);
+    }
+
+    // SignalR can queue calls well past its socket buffers. This marker runs in order on the
+    // destination's dispatch queue; it says nothing about decryption, event IDs or storage.
+    internal async Task<bool> HasSyncCapacityAsync(string handle, string device, string sender, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var available = false;
+        foreach (var id in registry.ConnectionsForDevice(handle, device))
+        {
+            try
+            {
+                available |= await hub.Clients.Client(id).InvokeAsync<bool>(
+                    OnlineRelayMethods.SyncCapacity, sender, deadline.Token);
+            }
+            catch (Exception ex) when (ex is IOException or HubException or OperationCanceledException)
+            {
+                logger.LogDebug(ex, "Sync receiver unavailable during flow control");
+                if (deadline.IsCancellationRequested) return false;
+            }
+        }
+        return available;
     }
 
     /// <summary>Delivers one opaque online-only control envelope to authenticated local sockets.</summary>
@@ -211,7 +263,8 @@ public sealed class MeshRouter(
 
         var toDevice = string.IsNullOrWhiteSpace(delivery.ToDevice) ? null : delivery.ToDevice;
         var delivered = await DeliverLocalAsync(handle, delivery, toDevice);
-        return delivered > 0 ? BackplaneDeliveryReceipt.Delivered : BackplaneDeliveryReceipt.NotDelivered;
+        return delivered.Accepted ? BackplaneDeliveryReceipt.Delivered
+            : new(BackplaneDeliveryOutcome.NotDelivered, SyncRetry: delivered.Code == OnlineRelaySendCodes.RateLimited ? delivered : null);
     }
 
     /// <summary>
@@ -220,26 +273,37 @@ public sealed class MeshRouter(
     /// socket. Only the cross-instance hop serializes the delivery to opaque JSON; the destination
     /// instance deserializes once and delivers the typed object. Never queues.
     /// </summary>
-    public async Task<BackplaneDeliveryOutcome> ForwardToDeviceAsync(
+    public async Task<OnlineRelaySendResult> ForwardToDeviceAsync(
         string handle,
         string deviceId,
         OnlineRelayDelivery delivery,
         string? excludeConnectionId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool streaming = false)
     {
         var normalized = Normalize(handle);
-        if (await DeliverLocalAsync(normalized, delivery, deviceId, excludeConnectionId) > 0)
-            return BackplaneDeliveryOutcome.Delivered;
+        var local = await DeliverLocalAsync(normalized, delivery, deviceId, excludeConnectionId, ct, streaming);
+        if (local.Accepted || local.Code == OnlineRelaySendCodes.RateLimited) return local;
 
         var owner = await backplane.GetInstanceForDeviceAsync(normalized, deviceId, ct);
         if (owner is null || string.Equals(owner, backplane.InstanceId, StringComparison.Ordinal))
-            return BackplaneDeliveryOutcome.NotDelivered;
+            return local;
 
         var deliveryJson = JsonSerializer.Serialize(delivery, Json);
-        var outcome = (await backplane.PublishToOwnerAsync(owner, normalized, deliveryJson, ct)).Outcome;
-        if (outcome == BackplaneDeliveryOutcome.Delivered)
+        while (true)
+        {
+            var reply = await backplane.PublishToOwnerAsync(owner, normalized, deliveryJson, ct);
+            if (reply.SyncRetry is { } retry)
+            {
+                if (!streaming || retry.RetryAfterMs is not > 0 || retry.WriteBytes is not > 0
+                    || retry.WriteBytes < Encoding.UTF8.GetByteCount(delivery.Ciphertext)) return retry;
+                await Task.Delay(retry.RetryAfterMs.Value, ct);
+                continue;
+            }
+            if (reply.Outcome != BackplaneDeliveryOutcome.Delivered) return local;
             metrics.BackplaneForwarded();
-        return outcome;
+            return new(true, OnlineRelaySendCodes.Delivered);
+        }
     }
 
     /// <summary>Delivers a Messages v2 envelope to one device's authenticated local sockets.</summary>

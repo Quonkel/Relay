@@ -278,6 +278,12 @@ public interface IRelayStore
     /// <summary>Deletes a per-handle override so configured defaults apply again.</summary>
     Task<bool> DeleteHandleRatePolicyAsync(string handle, CancellationToken ct = default);
 
+    /// <summary>Independent, optional field on the same document as the message limits.</summary>
+    Task<long?> GetMediaBytesPerSecondAsync(string handle, CancellationToken ct = default);
+    Task SetMediaBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default);
+    Task<long?> GetSyncBytesPerSecondAsync(string handle, CancellationToken ct = default);
+    Task SetSyncBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default);
+
     // ---- Capability directory + reputation ----------------------------------
 
     /// <summary>

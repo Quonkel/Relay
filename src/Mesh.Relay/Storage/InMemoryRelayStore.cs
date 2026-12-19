@@ -20,6 +20,8 @@ public sealed class InMemoryRelayStore : IRelayStore
     private readonly ConcurrentDictionary<string, List<TrustChainSlot>> trustChains = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DateTimeOffset>> invites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, StoredService> services = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> mediaRates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> syncRates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HandleRatePolicy> ratePolicies = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, object> handleGates = new(StringComparer.OrdinalIgnoreCase);
 
@@ -93,6 +95,8 @@ public sealed class InMemoryRelayStore : IRelayStore
                 return Task.FromResult(false);
             invites.TryRemove(normalized, out _);
             ratePolicies.TryRemove(normalized, out _);
+            mediaRates.TryRemove(normalized, out _);
+            syncRates.TryRemove(normalized, out _);
             trustChains.TryRemove(normalized, out _);
             deletingHandles.TryRemove(normalized, out _);
             return Task.FromResult(true);
@@ -377,6 +381,28 @@ public sealed class InMemoryRelayStore : IRelayStore
         Purge(map);
         var ok = map.TryRemove(codeHash, out var exp) && exp > DateTimeOffset.UtcNow;
         return Task.FromResult(ok);
+    }
+
+    public Task<long?> GetMediaBytesPerSecondAsync(string handle, CancellationToken ct = default)
+        => Task.FromResult<long?>(mediaRates.TryGetValue(NormalizeHandle(handle), out var rate) ? rate : null);
+
+    public Task SetMediaBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default)
+    {
+        var key = NormalizeHandle(handle);
+        if (rate is { } value) mediaRates[key] = value;
+        else mediaRates.TryRemove(key, out _);
+        return Task.CompletedTask;
+    }
+
+    public Task<long?> GetSyncBytesPerSecondAsync(string handle, CancellationToken ct = default)
+        => Task.FromResult<long?>(syncRates.TryGetValue(NormalizeHandle(handle), out var rate) ? rate : null);
+
+    public Task SetSyncBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default)
+    {
+        var key = NormalizeHandle(handle);
+        if (rate is { } value) syncRates[key] = value;
+        else syncRates.TryRemove(key, out _);
+        return Task.CompletedTask;
     }
 
     public Task<HandleRatePolicy?> GetHandleRatePolicyAsync(string handle, CancellationToken ct = default)

@@ -1,4 +1,5 @@
 using Mesh.Relay.Push;
+using Mesh.Shared;
 
 namespace Mesh.Relay.Backplane;
 
@@ -12,7 +13,7 @@ public enum BackplaneDeliveryOutcome
 
 /// <summary>Outcome of one directed cross-instance forward.</summary>
 public readonly record struct BackplaneDeliveryReceipt(
-    BackplaneDeliveryOutcome Outcome, string? PreviewReply = null)
+    BackplaneDeliveryOutcome Outcome, string? PreviewReply = null, OnlineRelaySendResult? SyncRetry = null)
 {
     public static BackplaneDeliveryReceipt NotDelivered =>
         new(BackplaneDeliveryOutcome.NotDelivered);

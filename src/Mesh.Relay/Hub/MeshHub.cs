@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
 using Mesh.Relay.Backplane;
@@ -15,7 +17,7 @@ using Mesh.Shared;
 namespace Mesh.Relay.Hub;
 
 /// <summary>
-/// The Protocol 9 online-only relay hub: an authenticated opaque switchboard. SignalR owns the
+/// The Protocol 11 online-only relay hub: an authenticated opaque switchboard. SignalR owns the
 /// socket, framing, keepalive and reconnection; this hub adds device-key authentication and
 /// forwards opaque encrypted frames to the live sockets that own the target.
 ///
@@ -25,9 +27,9 @@ namespace Mesh.Relay.Hub;
 /// contentless push wake so a backgrounded device reconnects and pulls. Custody stays with the
 /// sender until an online socket receives the frame, so a wake is never delivery.
 ///
-/// Auth (exact Protocol 9): the connect query carries handle, deviceId, protocolVersion,
+/// Auth: the connect query carries handle, deviceId, protocolVersion, fileTransport, syncTransport,
 /// authGeneration and custodyHead. The hub rejects an unknown handle, a device that is not
-/// authorized, a protocol other than 9, or stale authority (auth generation / custody head that do
+/// authorized, incompatible protocol or file transport, or stale authority (auth generation / custody head that do
 /// not match the store) BEFORE any presence is set. It then issues a fresh nonce; the client signs
 /// the canonical connect challenge (see <see cref="RelayConnectChallenge"/>) with its device private
 /// key and calls <see cref="Authenticate"/>. Only after the signature verifies is presence set.
@@ -53,7 +55,8 @@ public sealed class MeshHub(
     LiveFaultHandshakeObserver handshakeObserver,
     LiveFaultTransportObserver transportObserver,
 #endif
-    ILogger<MeshHub> logger) : Microsoft.AspNetCore.SignalR.Hub
+    ILogger<MeshHub> logger,
+    MediaChannelBroker? media = null) : Microsoft.AspNetCore.SignalR.Hub
 {
     private static readonly TimeSpan PresenceTtl = TimeSpan.FromSeconds(30);
     private static readonly IReadOnlySet<string> OnlineControlKinds = MeshKinds.OnlineControl;
@@ -67,14 +70,15 @@ public sealed class MeshHub(
         var authGeneration = long.TryParse(http?.Request.Query["authGeneration"].ToString(), out var ag) ? ag : -1;
         var custodyHead = http?.Request.Query["custodyHead"].ToString() ?? "";
 
-        if (protocolVersion != MeshProtocol.Version)
+        if (!MeshProtocol.Accepts(protocolVersion, http?.Request.Query["fileTransport"].ToString(),
+                http?.Request.Query["syncTransport"].ToString()))
         {
             await Clients.Caller.SendAsync(
                 MeshHubProtocol.Handshake,
                 new HandshakeResponse(
                     MeshProtocol.Version,
                     HandshakeResult.VersionMismatch,
-                    $"Relay protocol {MeshProtocol.Version} is required. Client sent {protocolVersion}."));
+                    $"Relay protocol {MeshProtocol.Version}, {ReplicationFeatures.Files} and {ReplicationFeatures.Sync} are required. Client sent {protocolVersion}."));
             Context.Abort();
             return;
         }
@@ -142,7 +146,9 @@ public sealed class MeshHub(
             return;
         }
 
-        var record = await store.GetHandleAsync(state.Handle);
+        using var lease = await registry.EnterPresenceAsync(state.Handle, Context.ConnectionAborted);
+        if (state.Authenticated || registry.Get(Context.ConnectionId) != state) return;
+        var record = await store.GetHandleAsync(state.Handle, Context.ConnectionAborted);
         var canonical = RelayConnectChallenge.Canonical(
             state.Nonce, state.Handle, state.DeviceId, state.ProtocolVersion, state.AuthGeneration, state.CustodyHead);
 
@@ -170,26 +176,28 @@ public sealed class MeshHub(
             return;
         }
 
+        state.AbortConnection = Context.Abort;
         registry.MarkAuthenticated(Context.ConnectionId, publicKey);
         lastOnline.Seen(state.Handle);
-        var now = clock.GetUtcNow();
-        await backplane.SetPresenceAsync(state.Handle);
-        await backplane.SetDevicePresenceAsync(state.Handle, state.DeviceId);
-
-        await Clients.Caller.SendAsync(
-            MeshHubProtocol.PresenceConfirmed,
-            new PresenceConfirmed(state.Handle, state.DeviceId, now, now + PresenceTtl, backplane.InstanceId));
+        try
+        {
+            await router.ConfirmPresenceAsync(Context.ConnectionId, state, clock.GetUtcNow(), PresenceTtl);
+        }
+        finally
+        {
+            if (state.LastPresence is null) Context.Abort();
+        }
         logger.LogInformation("hub authenticated: handle={Handle} device={Device}", state.Handle, state.DeviceId);
     }
 
     /// <summary>
     /// Online-only opaque forward. Stamps sender identity from the authenticated connection,
-    /// validates route/size/push-class, rate limits, de-duplicates, then delivers to the target's
-    /// live socket(s) or answers not_online (emitting a contentless wake for offline devices).
+    /// validates the route and write size, rate limits, de-duplicates, then delivers to the target's
+    /// live socket(s) or answers not_online. Waking an offline device is a separate request.
     /// </summary>
     public async Task<OnlineRelaySendResult> Relay(OnlineRelayFrame frame)
     {
-        var (connection, _, revoked) = await GetAuthorizedConnectionAsync();
+        var (connection, target, revoked) = await GetAuthorizedConnectionAsync();
         if (revoked)
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.DeviceRevoked);
         if (connection?.Handle is null || connection.DeviceId is null)
@@ -198,21 +206,107 @@ public sealed class MeshHub(
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.NotOnline);
         }
 
+        return await ForwardFrameAsync(frame, connection, target, Context.ConnectionAborted);
+    }
+
+    public async IAsyncEnumerable<SyncStreamReply> RelayStream(string device, ChannelReader<OnlineRelayFrame> writes,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var (source, account, revoked) = await GetAuthorizedConnectionAsync();
+        if (source?.Handle is null || source.DeviceId is null || account is null || revoked)
+        {
+            yield return new(0, new(false, OnlineRelaySendCodes.DeviceRevoked));
+            yield break;
+        }
+        var authorized = AuthorizedDeviceIds(account);
+        if (device == source.DeviceId || !authorized.Contains(device))
+        {
+            yield return new(0, new(false, OnlineRelaySendCodes.TargetDeviceUnknown));
+            yield break;
+        }
+        if (!source.SyncUploads.TryAdd(device, 0))
+        {
+            yield return new(0, new(false, OnlineRelaySendCodes.RateLimited, 100));
+            yield break;
+        }
+        try
+        {
+            var destination = registry.WatchDevice(source.Handle, device);
+            var owner = destination is null ? await backplane.GetInstanceForDeviceAsync(source.Handle, device, ct) : null;
+            if (destination is null && (owner is null || owner == backplane.InstanceId))
+            {
+                yield return new(0, new(false, OnlineRelaySendCodes.NotOnline));
+                yield break;
+            }
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, Context.ConnectionAborted,
+                source.Disconnected, destination ?? CancellationToken.None);
+            var released = 0;
+            Task<bool>? capacity = null;
+            OnlineRelaySendResult result = new(true, OnlineRelaySendCodes.Delivered);
+            while (true)
+            {
+                try
+                {
+                    if (!await writes.WaitToReadAsync(stop.Token)) break;
+                    stop.Token.ThrowIfCancellationRequested();
+                    if (!writes.TryRead(out var write)) continue;
+                    if (write is null || write.ToDevice != device)
+                    {
+                        result = new(false, OnlineRelaySendCodes.TargetDeviceUnknown);
+                        break;
+                    }
+                    result = await ForwardFrameAsync(write, source, account, stop.Token, authorized);
+                    if (!result.Accepted) break;
+                    released += SyncStreamReply.Cost(write.Ciphertext.Length);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    result = new(false, source.Authenticated ? OnlineRelaySendCodes.NotOnline : OnlineRelaySendCodes.DeviceRevoked);
+                    break;
+                }
+                if (released < SyncStreamReply.Window / 4) continue;
+                // Overlap one window with the receiver's dispatch. Never wait for an event receipt.
+                if (destination is not null)
+                {
+                    if (capacity is not null && !await capacity)
+                    {
+                        result = new(false, OnlineRelaySendCodes.NotOnline);
+                        break;
+                    }
+                    capacity = router.HasSyncCapacityAsync(source.Handle, device, source.DeviceId, stop.Token);
+                }
+                yield return new(released);
+                released = 0;
+            }
+            if (capacity is not null && result.Accepted && !await capacity)
+                result = new(false, OnlineRelaySendCodes.NotOnline);
+            await stop.CancelAsync();
+            yield return new(0, result);
+        }
+        finally { source.SyncUploads.TryRemove(device, out _); }
+    }
+
+    private async Task<OnlineRelaySendResult> ForwardFrameAsync(OnlineRelayFrame frame,
+        ConnectionRegistry.ConnState connection, StoredHandle? target, CancellationToken ct,
+        IReadOnlySet<string>? streamDevices = null)
+    {
+        if (!connection.Authenticated || connection.Handle is null || connection.DeviceId is null)
+            return new(false, OnlineRelaySendCodes.DeviceRevoked);
         if (frame is null
             || string.IsNullOrWhiteSpace(frame.ToHandle)
-            || string.IsNullOrWhiteSpace(frame.FrameId)
+            || string.IsNullOrWhiteSpace(frame.FrameId) || frame.FrameId.Length > 128
             || string.IsNullOrEmpty(frame.Ciphertext))
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.NotOnline);
 
-        if (Encoding.UTF8.GetByteCount(frame.Ciphertext) > OnlineReplicationLimits.MaxTransportBytes)
+        var ceiling = streamDevices is null ? OnlineReplicationLimits.MaxTransportBytes : OnlineReplicationLimits.SyncWriteBytes;
+        if (Encoding.UTF8.GetByteCount(frame.Ciphertext) > ceiling)
         {
             metrics.FrameRejectedTooLarge();
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.TooLarge);
         }
 
-        var pushClass = OnlinePushClasses.IsKnown(frame.PushClass) ? frame.PushClass : OnlinePushClasses.Normal;
         var toHandle = Normalize(frame.ToHandle);
-        // Messages v2: Protocol 9 replication runs only between one account's own devices.
+        // Messages v2: Protocol 11 replication runs only between one account's own devices.
         if (!string.Equals(toHandle, connection.Handle, StringComparison.Ordinal))
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.CrossAccount);
         var directed = !string.IsNullOrWhiteSpace(frame.ToDevice);
@@ -229,7 +323,9 @@ public sealed class MeshHub(
         }
 #endif
 
-        var admission = dedup.TryBegin(frame.FrameId);
+        var id = OnlineReplicationProtocol.HashText(
+            $"{connection.Handle}:{connection.DeviceId}:{frame.ToDevice}:{frame.FrameId}");
+        var admission = dedup.TryBegin(id);
         if (admission == RelayFrameDedup.Admission.Delivered)
             return new OnlineRelaySendResult(true, OnlineRelaySendCodes.Delivered);
         if (admission == RelayFrameDedup.Admission.InFlight)
@@ -237,26 +333,27 @@ public sealed class MeshHub(
 
         try
         {
-            var bucket = directed ? MessageRateBucket.Direct : MessageRateBucket.Group;
-            var (decision, policy) = await rateLimiter.TryAcquireAsync(
-                connection.Handle, bucket, Context.ConnectionAborted);
-            if (!decision.Allowed)
+            HandleRatePolicy? policy = null;
+            if (!directed)
             {
-                metrics.RateLimitRejected();
-                dedup.Release(frame.FrameId);
-                return new OnlineRelaySendResult(
-                    false, OnlineRelaySendCodes.RateLimited, decision.RetryAfterMs);
+                var group = await rateLimiter.TryAcquireAsync(connection.Handle, MessageRateBucket.Group, Context.ConnectionAborted);
+                if (!group.Decision.Allowed)
+                {
+                    metrics.RateLimitRejected();
+                    dedup.Release(id);
+                    return new(false, OnlineRelaySendCodes.RateLimited, group.Decision.RetryAfterMs);
+                }
+                policy = group.Policy;
             }
 
-            var target = await store.GetHandleAsync(toHandle, Context.ConnectionAborted);
             if (target is null)
             {
                 metrics.OfflineNack();
-                dedup.Release(frame.FrameId);
+                dedup.Release(id);
                 return new OnlineRelaySendResult(false, OnlineRelaySendCodes.NotOnline);
             }
 
-            var authorizedDevices = AuthorizedDeviceIds(target);
+            var authorizedDevices = streamDevices ?? AuthorizedDeviceIds(target);
             var excludeSelf = string.Equals(toHandle, connection.Handle, StringComparison.Ordinal)
                 ? Context.ConnectionId
                 : null;
@@ -267,29 +364,36 @@ public sealed class MeshHub(
                     toHandle,
                     frame.ToDevice!,
                     frame,
-                    pushClass,
                     authorizedDevices,
-                    excludeSelf)
+                    excludeSelf, ct, streamDevices is not null)
                 : await RelayAccountAsync(
                     connection,
                     toHandle,
                     frame,
-                    pushClass,
                     authorizedDevices,
-                    policy,
+                    policy!,
                     excludeSelf);
+            if (result.Code == OnlineRelaySendCodes.RateLimited) metrics.RateLimitRejected();
             if (result.Accepted)
-                dedup.Commit(frame.FrameId);
+                dedup.Commit(id);
             else
-                dedup.Release(frame.FrameId);
+                dedup.Release(id);
             return result;
         }
         catch
         {
-            dedup.Release(frame.FrameId);
+            dedup.Release(id);
             throw;
         }
     }
+    public async Task<bool> OpenMedia(string peerDevice)
+    {
+        if (media is null || !DeviceProtocol.IsValidDeviceId(peerDevice)) return false;
+        var (caller, registration, _) = await GetAuthorizedConnectionAsync();
+        if (caller is null || registration is null || caller.DeviceId == peerDevice) return false;
+        return await media.OpenAsync(Context.ConnectionId, caller, registration, peerDevice, Context.ConnectionAborted);
+    }
+
     /// <summary>Authenticates and emits an ephemeral contentless wake for one authorized device.</summary>
     public async Task<OnlineWakeResult> Wake(OnlineWakeRequest request)
     {
@@ -363,7 +467,7 @@ public sealed class MeshHub(
     /// <summary>
     /// Routes an encrypted control envelope only while the target is online. This is not a message
     /// queue: the relay never stores the envelope and returns not_online when no target socket exists.
-    /// Messages between accounts use SendMessage (Messages v2); one account's history uses Protocol 9.
+    /// Messages between accounts use SendMessage (Messages v2); one account's history uses direct sync.
     /// </summary>
     public async Task<MeshSendResult> SendEnvelope(MeshEnvelope env)
     {
@@ -401,17 +505,23 @@ public sealed class MeshHub(
             FromDevice = connection.DeviceId,
             To = toHandle
         };
+        var authorized = AuthorizedDeviceIds(target);
         string? directedDevice = string.IsNullOrWhiteSpace(stamped.ToDevice) ? null : stamped.ToDevice;
         if (stamped.Kind is MeshKinds.AtomicAgentRequest or MeshKinds.ServiceRequest)
         {
-            var online = (await OnlineDevicesAsync(toHandle)).ToHashSet(StringComparer.Ordinal);
+            var online = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var device in authorized)
+            {
+                if (registry.ConnectionsForDevice(toHandle, device).Count > 0
+                    || await backplane.GetInstanceForDeviceAsync(toHandle, device, Context.ConnectionAborted) is not null)
+                    online.Add(device);
+            }
             directedDevice = AgentRoutingPolicy.ChooseOnlineDevice(target, online);
             if (directedDevice is null)
                 return MeshSendResult.Reject("agent_unavailable");
             stamped = stamped with { ToDevice = directedDevice };
         }
 
-        var authorized = AuthorizedDeviceIds(target);
         if (directedDevice is not null)
         {
             if (!authorized.Contains(directedDevice))
@@ -587,30 +697,23 @@ public sealed class MeshHub(
         string toHandle,
         string toDevice,
         OnlineRelayFrame frame,
-        string pushClass,
         IReadOnlySet<string> authorizedDevices,
-        string? excludeSelf)
+        string? excludeSelf, CancellationToken ct, bool streaming)
     {
         if (!authorizedDevices.Contains(toDevice))
             return new OnlineRelaySendResult(false, OnlineRelaySendCodes.TargetDeviceUnknown);
 
-        var delivery = StampDelivery(connection, toHandle, toDevice, frame, pushClass);
-        var outcome = await router.ForwardToDeviceAsync(toHandle, toDevice, delivery, excludeSelf, Context.ConnectionAborted);
-        if (outcome == BackplaneDeliveryOutcome.Delivered)
-        {
-            metrics.OnlineDelivered();
-            return new OnlineRelaySendResult(true, OnlineRelaySendCodes.Delivered);
-        }
-
-        metrics.OfflineNack();
-        return new OnlineRelaySendResult(false, OnlineRelaySendCodes.NotOnline);
+        var delivery = StampDelivery(connection, toHandle, toDevice, frame);
+        var outcome = await router.ForwardToDeviceAsync(toHandle, toDevice, delivery, excludeSelf, ct, streaming);
+        if (outcome.Accepted) metrics.OnlineDelivered();
+        else if (outcome.Code == OnlineRelaySendCodes.NotOnline) metrics.OfflineNack();
+        return outcome;
     }
 
     private async Task<OnlineRelaySendResult> RelayAccountAsync(
         ConnectionRegistry.ConnState connection,
         string toHandle,
         OnlineRelayFrame frame,
-        string pushClass,
         IReadOnlySet<string> authorizedDevices,
         HandleRatePolicy policy,
         string? excludeSelf)
@@ -619,9 +722,10 @@ public sealed class MeshHub(
         var delivered = 0;
         foreach (var device in fanout)
         {
-            var delivery = StampDelivery(connection, toHandle, device, frame, pushClass);
+            var delivery = StampDelivery(connection, toHandle, device, frame);
             var outcome = await router.ForwardToDeviceAsync(toHandle, device, delivery, excludeSelf, Context.ConnectionAborted);
-            if (outcome == BackplaneDeliveryOutcome.Delivered) delivered++;
+            if (outcome.Accepted) delivered++;
+            else if (outcome.Code == OnlineRelaySendCodes.RateLimited && delivered == 0) return outcome;
         }
 
         if (delivered > 0)
@@ -634,57 +738,43 @@ public sealed class MeshHub(
         return new OnlineRelaySendResult(false, OnlineRelaySendCodes.NotOnline);
     }
 
-    /// <summary>Resolves which of the requested handles have a live device online right now.</summary>
+    /// <summary>Compatibility for older clients. Never consult the directory to answer a presence query.</summary>
     public async Task<OnlinePresenceSnapshot> ResolvePresence(string[] handles)
     {
-        var (connection, _, _) = await GetAuthorizedConnectionAsync();
-        if (connection?.Handle is null)
+        var connection = registry.Get(Context.ConnectionId);
+        if (connection is not { Authenticated: true, Handle: { } handle })
         {
             Context.Abort();
-            return new OnlinePresenceSnapshot(Array.Empty<OnlineHandlePresence>());
+            return new([]);
         }
-
-        var result = new List<OnlineHandlePresence>();
-        foreach (var raw in handles ?? Array.Empty<string>())
+        using var lease = await registry.EnterPresenceAsync(handle, Context.ConnectionAborted);
+        if (!connection.Authenticated || connection.LastPresence is null || registry.Get(Context.ConnectionId) != connection)
         {
-            var handle = Normalize(raw);
-            if (string.IsNullOrWhiteSpace(handle)) continue;
-            // Presence is private: an account sees only its own devices.
-            if (!string.Equals(handle, connection.Handle, StringComparison.Ordinal)) continue;
-            var devices = await OnlineDevicesAsync(handle);
-            result.Add(new OnlineHandlePresence(handle, devices.Count > 0, devices));
+            Context.Abort();
+            return new([]);
         }
-        return new OnlinePresenceSnapshot(result);
-    }
-
-    private async Task<IReadOnlyList<string>> OnlineDevicesAsync(string handle)
-    {
-        var record = await store.GetHandleAsync(handle, Context.ConnectionAborted);
-        if (record is null) return Array.Empty<string>();
-
-        var online = new List<string>();
-        foreach (var device in AuthorizedDeviceIds(record))
+        if (handles?.Any(raw => !string.IsNullOrWhiteSpace(raw) && Normalize(raw) == handle) != true)
+            return new([]);
+        var devices = connection.LastPresence.Devices;
+        if (connection.DeviceId is null || !devices.Contains(connection.DeviceId, StringComparer.Ordinal))
         {
-            if (registry.ConnectionsForDevice(handle, device).Count > 0
-                || await backplane.GetInstanceForDeviceAsync(handle, device, Context.ConnectionAborted) is not null)
-                online.Add(device);
+            Context.Abort();
+            return new([]);
         }
-        return online;
+        return new([new OnlineHandlePresence(handle, true, devices)]);
     }
 
     private OnlineRelayDelivery StampDelivery(
         ConnectionRegistry.ConnState connection,
         string toHandle,
         string? toDevice,
-        OnlineRelayFrame frame,
-        string pushClass)
+        OnlineRelayFrame frame)
         => new(
             FromHandle: connection.Handle!,
             FromDevice: connection.DeviceId!,
             ToHandle: toHandle,
             ToDevice: toDevice,
             FrameId: frame.FrameId,
-            PushClass: pushClass,
             Ciphertext: frame.Ciphertext);
 
 
@@ -706,20 +796,20 @@ public sealed class MeshHub(
             return (connection, registration, false);
 
         // The device was revoked (or the handle deleted) since this socket authenticated.
-        registry.RevokeDevice(connection.Handle, connection.DeviceId);
-        await backplane.ClearDevicePresenceAsync(connection.Handle, connection.DeviceId);
-        if (registry.ConnectionsFor(connection.Handle).Count == 0)
-            await backplane.ClearPresenceAsync(connection.Handle);
+        if (registration is null)
+            await MeshRouter.ForgetPresenceAsync(registry, backplane, connection.Handle);
+        else
+            await router.RevokePresenceAsync(connection.Handle, connection.DeviceId, registration.AuthGeneration);
         return (null, null, true);
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         var connection = registry.Get(Context.ConnectionId);
-        var counted = connection is not null;
+        using var lease = connection?.Handle is { } account ? await registry.EnterPresenceAsync(account) : null;
         var handle = registry.Remove(Context.ConnectionId);
 
-        if (counted)
+        if (connection is not null)
         {
             metrics.ConnectionClosed();
             logger.LogInformation(
@@ -729,13 +819,11 @@ public sealed class MeshHub(
                 exception?.Message ?? "none");
         }
 
-        if (connection is { Authenticated: true, Handle: not null })
+        if (connection is { Authenticated: true, Handle: not null, DeviceId: not null })
+        {
             lastOnline.Seen(connection.Handle);
-        if (connection is { Authenticated: true, Handle: not null, DeviceId: not null }
-            && registry.ConnectionsForDevice(connection.Handle, connection.DeviceId).Count == 0)
-            await backplane.ClearDevicePresenceAsync(connection.Handle, connection.DeviceId);
-        if (handle is not null)
-            await backplane.ClearPresenceAsync(handle); // only when it was the last local connection
+            await router.DisconnectPresenceAsync(connection.Handle, connection.DeviceId);
+        }
 
         await base.OnDisconnectedAsync(exception);
     }

@@ -351,7 +351,12 @@ public sealed partial class CosmosRelayStore : IRelayStore
             new PartitionKey(handle),
             "SELECT c.id FROM c",
             ct).ConfigureAwait(false);
-        await DeleteHandleRatePolicyAsync(handle, ct).ConfigureAwait(false);
+        await UpdateRatePolicyAsync(handle, doc =>
+        {
+            doc.MessagesPerMinute = null;
+            doc.MediaBytesPerSecond = null;
+            doc.SyncBytesPerSecond = null;
+        }, ct).ConfigureAwait(false);
 
         for (var attempt = 0; attempt <= maxAttempts; attempt++)
         {
@@ -772,25 +777,48 @@ public sealed partial class CosmosRelayStore : IRelayStore
     }
 
     /// <inheritdoc />
-    public async Task<HandleRatePolicy?> GetHandleRatePolicyAsync(
-        string handle, CancellationToken ct = default)
+    public async Task<HandleRatePolicy?> GetHandleRatePolicyAsync(string handle, CancellationToken ct = default)
+    {
+        var doc = (await ReadRatePolicyAsync(NormalizeHandle(handle), ct).ConfigureAwait(false))?.Resource;
+        return doc?.MessagesPerMinute is { } rate
+            ? new HandleRatePolicy(rate, doc.BurstCapacity, doc.GroupMessagesPerMinute,
+                doc.GroupBurstCapacity, doc.MaxFanoutRecipients, doc.Enabled)
+            : null;
+    }
+
+    public async Task<long?> GetMediaBytesPerSecondAsync(string handle, CancellationToken ct = default)
+        => (await ReadRatePolicyAsync(NormalizeHandle(handle), ct).ConfigureAwait(false))?.Resource.MediaBytesPerSecond;
+
+    public Task SetMediaBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default)
+        => UpdateRatePolicyAsync(handle, doc => doc.MediaBytesPerSecond = rate, ct);
+
+    public async Task<long?> GetSyncBytesPerSecondAsync(string handle, CancellationToken ct = default)
+        => (await ReadRatePolicyAsync(NormalizeHandle(handle), ct).ConfigureAwait(false))?.Resource.SyncBytesPerSecond;
+
+    public Task SetSyncBytesPerSecondAsync(string handle, long? rate, CancellationToken ct = default)
+        => UpdateRatePolicyAsync(handle, doc => doc.SyncBytesPerSecond = rate, ct);
+
+    public Task SetHandleRatePolicyAsync(string handle, HandleRatePolicy policy, CancellationToken ct = default)
+        => UpdateRatePolicyAsync(handle, doc =>
+        {
+            doc.MessagesPerMinute = policy.MessagesPerMinute;
+            doc.BurstCapacity = policy.BurstCapacity;
+            doc.GroupMessagesPerMinute = policy.GroupMessagesPerMinute;
+            doc.GroupBurstCapacity = policy.GroupBurstCapacity;
+            doc.MaxFanoutRecipients = policy.MaxFanoutRecipients;
+            doc.Enabled = policy.Enabled;
+        }, ct);
+
+    public Task<bool> DeleteHandleRatePolicyAsync(string handle, CancellationToken ct = default)
+        => UpdateRatePolicyAsync(handle, doc => doc.MessagesPerMinute = null, ct);
+
+    private async Task<ItemResponse<RatePolicyDoc>?> ReadRatePolicyAsync(string handle, CancellationToken ct)
     {
         await EnsureInitAsync(ct).ConfigureAwait(false);
-        var normalizedHandle = NormalizeHandle(handle);
         try
         {
-            var response = await ratePoliciesContainer
-                .ReadItemAsync<RatePolicyDoc>(
-                    normalizedHandle, new PartitionKey(normalizedHandle), cancellationToken: ct)
-                .ConfigureAwait(false);
-            var doc = response.Resource;
-            return new HandleRatePolicy(
-                doc.MessagesPerMinute,
-                doc.BurstCapacity,
-                doc.GroupMessagesPerMinute,
-                doc.GroupBurstCapacity,
-                doc.MaxFanoutRecipients,
-                doc.Enabled);
+            return await ratePoliciesContainer.ReadItemAsync<RatePolicyDoc>(
+                handle, new PartitionKey(handle), cancellationToken: ct).ConfigureAwait(false);
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
@@ -798,47 +826,38 @@ public sealed partial class CosmosRelayStore : IRelayStore
         }
     }
 
-    /// <inheritdoc />
-    public async Task SetHandleRatePolicyAsync(
-        string handle, HandleRatePolicy policy, CancellationToken ct = default)
+    // A bandwidth-only document must not freeze today's message defaults. Compare-and-swap so a racing
+    // legacy message edit (including DELETE) cannot erase a signed bandwidth override, or vice versa.
+    private async Task<bool> UpdateRatePolicyAsync(string handle, Action<RatePolicyDoc> edit, CancellationToken ct)
     {
-        await EnsureInitAsync(ct).ConfigureAwait(false);
-        var normalizedHandle = NormalizeHandle(handle);
-        var doc = new RatePolicyDoc
+        var key = NormalizeHandle(handle);
+        var partition = new PartitionKey(key);
+        for (var attempt = 0; ; attempt++)
         {
-            Id = normalizedHandle,
-            Handle = normalizedHandle,
-            MessagesPerMinute = policy.MessagesPerMinute,
-            BurstCapacity = policy.BurstCapacity,
-            GroupMessagesPerMinute = policy.GroupMessagesPerMinute,
-            GroupBurstCapacity = policy.GroupBurstCapacity,
-            MaxFanoutRecipients = policy.MaxFanoutRecipients,
-            Enabled = policy.Enabled,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
-
-        await ratePoliciesContainer
-            .UpsertItemAsync(doc, new PartitionKey(normalizedHandle), cancellationToken: ct)
-            .ConfigureAwait(false);
-    }
-
-    /// <inheritdoc />
-    public async Task<bool> DeleteHandleRatePolicyAsync(
-        string handle, CancellationToken ct = default)
-    {
-        await EnsureInitAsync(ct).ConfigureAwait(false);
-        var normalizedHandle = NormalizeHandle(handle);
-        try
-        {
-            await ratePoliciesContainer
-                .DeleteItemAsync<RatePolicyDoc>(
-                    normalizedHandle, new PartitionKey(normalizedHandle), cancellationToken: ct)
-                .ConfigureAwait(false);
-            return true;
-        }
-        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-        {
-            return false;
+            var read = await ReadRatePolicyAsync(key, ct).ConfigureAwait(false);
+            var doc = read?.Resource ?? new RatePolicyDoc { Id = key, Handle = key };
+            var hadMessages = doc.MessagesPerMinute.HasValue;
+            edit(doc);
+            doc.UpdatedAt = DateTimeOffset.UtcNow;
+            var options = new ItemRequestOptions { IfMatchEtag = read?.ETag };
+            try
+            {
+                if (doc.MessagesPerMinute is null && doc.MediaBytesPerSecond is null && doc.SyncBytesPerSecond is null)
+                {
+                    if (read is not null)
+                        await ratePoliciesContainer.DeleteItemAsync<RatePolicyDoc>(key, partition, options, ct).ConfigureAwait(false);
+                }
+                else if (read is null)
+                    await ratePoliciesContainer.CreateItemAsync(doc, partition, cancellationToken: ct).ConfigureAwait(false);
+                else
+                    await ratePoliciesContainer.ReplaceItemAsync(doc, key, partition, options, ct).ConfigureAwait(false);
+                return hadMessages;
+            }
+            catch (CosmosException ex) when (attempt < 4 && ex.StatusCode is
+                HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+            {
+                // Another writer won; merge again against its version.
+            }
         }
     }
 
@@ -1318,8 +1337,13 @@ public sealed partial class CosmosRelayStore : IRelayStore
         [JsonPropertyName("handle")]
         public string Handle { get; set; } = "";
 
-        [JsonPropertyName("messagesPerMinute")]
-        public int MessagesPerMinute { get; set; }
+        [JsonPropertyName("mediaBytesPerSecond"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public long? MediaBytesPerSecond { get; set; }
+        [JsonPropertyName("syncBytesPerSecond"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public long? SyncBytesPerSecond { get; set; }
+
+        [JsonPropertyName("messagesPerMinute"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public int? MessagesPerMinute { get; set; }
 
         [JsonPropertyName("burstCapacity")]
         public int BurstCapacity { get; set; }

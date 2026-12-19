@@ -31,8 +31,24 @@ public sealed class ConnectionRegistry
         public string? DeviceId { get; set; }
         public string Nonce { get; set; } = "";
         public bool Authenticated { get; set; }
+        internal AccountPresenceSnapshot? LastPresence { get; set; }
+        internal Action? AbortConnection { get; set; }
 
-        /// <summary>The Protocol 9 protocol version asserted on the connect query (always 9 once accepted).</summary>
+        private readonly CancellationTokenSource disconnected = new();
+        internal CancellationToken Disconnected => disconnected.Token;
+        internal void CloseMedia() => disconnected.Cancel();
+
+        internal void Revoke()
+        {
+            Authenticated = false;
+            LastPresence = null;
+            CloseMedia();
+            AbortConnection?.Invoke();
+        }
+
+        internal ConcurrentDictionary<string, byte> SyncUploads { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The exact protocol version asserted on the connect query.</summary>
         public int ProtocolVersion { get; set; }
 
         /// <summary>The authentication generation the client asserted at connect, bound into the challenge.</summary>
@@ -61,6 +77,21 @@ public sealed class ConnectionRegistry
             var updated = Interlocked.Decrement(ref outboundInFlight);
             if (updated < 0) Interlocked.Exchange(ref outboundInFlight, 0);
         }
+    }
+
+    // Serialize registration, disconnect, revocation and publication without retaining a lock per past account.
+    private readonly SemaphoreSlim[] presenceGates = Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
+    internal async ValueTask<IDisposable> EnterPresenceAsync(string handle, CancellationToken ct = default)
+    {
+        var gate = presenceGates[(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(handle) % presenceGates.Length];
+        await gate.WaitAsync(ct);
+        return new PresenceLease(gate);
+    }
+
+    private sealed class PresenceLease(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
     }
 
     private readonly ConcurrentDictionary<string, ConnState> byConnection = new();
@@ -97,6 +128,31 @@ public sealed class ConnectionRegistry
         byHandle.GetOrAdd(s.Handle, _ => new()).TryAdd(connectionId, 0);
     }
 
+    private readonly Dictionary<(string Handle, string Device), CancellationTokenSource> deviceLifetimes = new();
+
+    // Multiple sockets can represent one device. Only the last disconnect ends its current lifetime.
+    internal CancellationToken? WatchDevice(string handle, string deviceId)
+    {
+        lock (deviceLifetimes)
+        {
+            if (ConnectionsForDevice(handle, deviceId).Count == 0) return null;
+            if (!deviceLifetimes.TryGetValue((handle, deviceId), out var lifetime))
+                deviceLifetimes[(handle, deviceId)] = lifetime = new();
+            return lifetime.Token;
+        }
+    }
+
+    private void CheckDeviceOffline(string handle, string deviceId)
+    {
+        CancellationTokenSource? lifetime;
+        lock (deviceLifetimes)
+        {
+            if (ConnectionsForDevice(handle, deviceId).Count != 0
+                || !deviceLifetimes.Remove((handle, deviceId), out lifetime)) return;
+        }
+        lifetime.Cancel();
+    }
+
     public IReadOnlyList<string> RevokeDevice(string handle, string deviceId)
     {
         if (!byHandle.TryGetValue(handle, out var set)) return [];
@@ -106,11 +162,12 @@ public sealed class ConnectionRegistry
             if (!byConnection.TryGetValue(connectionId, out var state)
                 || !string.Equals(state.DeviceId, deviceId, StringComparison.Ordinal))
                 continue;
-            state.Authenticated = false;
+            state.Revoke();
             set.TryRemove(connectionId, out _);
             revoked.Add(connectionId);
         }
         if (set.IsEmpty) byHandle.TryRemove(handle, out _);
+        CheckDeviceOffline(handle, deviceId);
         return revoked;
     }
 
@@ -132,12 +189,13 @@ public sealed class ConnectionRegistry
                 && authorizedPublicKeys.Contains(state.PublicKey))
                 continue;
 
-            state.Authenticated = false;
+            state.Revoke();
             set.TryRemove(connectionId, out _);
             if (!string.IsNullOrWhiteSpace(state.DeviceId))
                 revokedDeviceIds.Add(state.DeviceId);
         }
         if (set.IsEmpty) byHandle.TryRemove(handle, out _);
+        foreach (var device in revokedDeviceIds) CheckDeviceOffline(handle, device);
         return revokedDeviceIds.ToArray();
     }
 
@@ -148,11 +206,13 @@ public sealed class ConnectionRegistry
     public string? Remove(string connectionId)
     {
         if (!byConnection.TryRemove(connectionId, out var s) || s.Handle is null) return null;
+        s.CloseMedia();
         if (byHandle.TryGetValue(s.Handle, out var set))
         {
             set.TryRemove(connectionId, out _);
             if (set.IsEmpty) byHandle.TryRemove(s.Handle, out _);
         }
+        if (s.DeviceId is not null) CheckDeviceOffline(s.Handle, s.DeviceId);
         return s.Authenticated && !HandleHasLocalConnections(s.Handle) ? s.Handle : null;
     }
 

@@ -17,10 +17,13 @@ namespace Mesh.Shared;
 public static class MeshProtocol
 {
     /// <summary>
-    /// 10 = Messages v2: Protocol 9 replication only between one account's own devices, contact
-    /// messages over SendMessage. Older clients are refused at connect.
+    /// 11 = direct position sync, Messages v2 and separate files.v2. No down-negotiation.
     /// </summary>
-    public const int Version = 10;
+    public const int Version = 11;
+    public const string ConnectDomain = "mesh.relay.connect.v11";
+
+    public static bool Accepts(int version, string? fileTransport, string? syncTransport)
+        => version == Version && fileTransport == ReplicationFeatures.Files && syncTransport == ReplicationFeatures.Sync;
 }
 
 public record RegisterHandleRequest(
@@ -33,10 +36,12 @@ public record RegisterHandleRequest(
     string? DevicePlatform = null,
     bool RemoteAgentEnabled = false,
     bool AgentHostEnabled = false,
-    int ProtocolVersion = MeshProtocol.Version,
+    [property: System.Text.Json.Serialization.JsonRequired] int ProtocolVersion = MeshProtocol.Version,
     CustodyEntry? CustodyAuthority = null,
     int ContextSelectionVersion = 0,
-    string? ContextSelectionSignature = null)
+    string? ContextSelectionSignature = null,
+    [property: System.Text.Json.Serialization.JsonRequired] string FileTransport = ReplicationFeatures.Files,
+    [property: System.Text.Json.Serialization.JsonRequired] string SyncTransport = ReplicationFeatures.Sync)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool AgentReady => RemoteAgentEnabled;
@@ -577,12 +582,21 @@ public sealed record HandshakeResponse(
     HandshakeResult Result,
     string? Error = null);
 
+/// <summary>Full authenticated device set. Revisions are ordered only within one SignalR connection.</summary>
+public sealed record AccountPresenceSnapshot(
+    string Handle,
+    string ConnectionId,
+    long Revision,
+    long AuthGeneration,
+    IReadOnlyList<string> Devices);
+
 public sealed record PresenceConfirmed(
     string Handle,
     string DeviceId,
     DateTimeOffset ConnectedAt,
     DateTimeOffset ExpiresAt,
-    string RelayInstanceId);
+    string RelayInstanceId,
+    AccountPresenceSnapshot? Presence = null);
 
 
 
@@ -928,8 +942,7 @@ public sealed record TopicRunRequestPayload(
     string? ContextSelectionRevision = null)
 {
     /// <summary>
-    /// Media items the executing device loads as this turn's attachments. Sent only to devices that advertise
-    /// <see cref="ReplicationFeatures.Files"/>; their files arrive through file frames instead of attachment chunks.
+    /// Stored media the executing device fetches on files.v2, never as attachment chunks.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

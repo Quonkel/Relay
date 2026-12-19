@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Mesh.Relay.Hub;
 using Mesh.Relay.Storage;
 using Mesh.Shared;
 
@@ -106,6 +107,8 @@ public static class LiveFaultAdminEndpoints
                 context.RequestAborted);
             if (!revoked.Revoked)
                 return Results.BadRequest(new { error = "previous authority could not be revoked" });
+            await context.RequestServices.GetRequiredService<MeshRouter>()
+                .RevokePresenceAsync(handle, request.PreviousDeviceId, revoked.AuthGeneration);
             var advanced = await relayStore.AdvanceCustodyAsync(
                 handle,
                 revoked.AuthGeneration,

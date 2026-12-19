@@ -140,6 +140,8 @@ public interface IRelayAdminStore
     /// <summary>Marks a month in which the account was online (its usage record is created if needed).</summary>
     Task MarkOnlineAsync(string month, string handle, CancellationToken ct = default);
 
+    Task<StoredAuditEntry?> FindAuditAsync(string id, CancellationToken ct = default);
+
     Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default);
 
     Task<AuditPage> ListAuditAsync(AuditQuery query, CancellationToken ct = default);

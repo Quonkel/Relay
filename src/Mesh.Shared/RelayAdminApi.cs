@@ -30,6 +30,10 @@ public static class RelayAdminApi
     public const int FingerprintLength = 64;
     public const string ReleasesUrl = "https://github.com/MeshRelayAI/Mesh-Admin/releases";
 
+    public const string SyncSetAction = "sync.set";
+    public const string SyncResetAction = "sync.reset";
+    public const string MediaSetAction = "media.set";
+    public const string MediaResetAction = "media.reset";
     public const string InboxEnableAction = "inbox.enable";
     public const string InboxDisableAction = "inbox.disable";
     public const string DeleteAction = "account.delete";
@@ -121,7 +125,9 @@ public sealed record RelayAdminStatus(
     double CostPerMillionRequestUnits,
     int InboxTtlHours,
     string Month,
-    bool Announcements);
+    bool Announcements,
+    bool MediaBandwidth = false,
+    bool SyncBandwidth = false);
 
 /// <summary>
 /// The accounts and months an admin works on. No handles means all accounts. No months means all time;
@@ -159,7 +165,33 @@ public sealed record RelayAdminAccount(
     double RequestUnits,
     double EstimatedCostUsd,
     bool Online,
-    DateTimeOffset? LastOnline);
+    DateTimeOffset? LastOnline,
+    RelayAdminMediaPolicy? Media = null,
+    RelayAdminSyncPolicy? Sync = null);
+
+public sealed record RelayAdminSyncPolicy(long? SyncBytesPerSecond, long DefaultBytesPerSecond, string Revision)
+{
+    public long EffectiveBytesPerSecond => SyncBytesPerSecond ?? DefaultBytesPerSecond;
+    public string Source => SyncBytesPerSecond.HasValue ? "Custom" : "Relay default";
+}
+
+public sealed record RelayAdminSyncRequest(
+    string OperationId,
+    string Handle,
+    string Revision,
+    [property: System.Text.Json.Serialization.JsonRequired] long? SyncBytesPerSecond);
+
+public sealed record RelayAdminMediaPolicy(long? MediaBytesPerSecond)
+{
+    public const long Default = 8 * 1024 * 1024;
+    public const long MaxRate = (1L << 53) - 1; // Largest exact JSON integer in Cosmos.
+    public long EffectiveBytesPerSecond => MediaBytesPerSecond ?? Default;
+}
+
+public sealed record RelayAdminMediaRequest(
+    string OperationId,
+    string Handle,
+    [property: System.Text.Json.Serialization.JsonRequired] long? MediaBytesPerSecond);
 
 /// <summary>A page of accounts with how many match. <see cref="Handles"/> lists every match when asked for handles only.</summary>
 public sealed record RelayAdminAccountPage(

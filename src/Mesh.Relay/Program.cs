@@ -63,10 +63,7 @@ var messagingOptions = RelayMessagingOptions.FromConfiguration(name => Config(bu
 IInboxStore inboxStore = store as CosmosRelayStore ?? (IInboxStore)new InMemoryMessagingStore(clock);
 IRelayAdminStore adminStore = (IRelayAdminStore)inboxStore;
 
-// Protocol 9 is online-only: attachments are opaque end-to-end-encrypted frames forwarded over the
-// hub exactly like any other payload. The relay never persists attachment ciphertext, so there is no
-// blob store here and no SAS-issuing endpoints.
-
+// Stored media is streamed by the local broker, never queued on the event backplane.
 IBackplane backplane = string.IsNullOrWhiteSpace(redisConn)
     ? new InMemoryBackplane(clock)
     : new RedisBackplane(redisConn);
@@ -133,6 +130,11 @@ builder.Services.AddSingleton<IRateLimitStore>(rateLimitStore);
 builder.Services.AddSingleton<IHandleRatePolicyProvider>(ratePolicyProvider);
 builder.Services.AddSingleton<IMessageRateLimiter>(messageRateLimiter);
 builder.Services.AddSingleton<ConnectionRegistry>();
+builder.Services.AddSingleton(SyncRate.FromConfiguration(
+    Config(builder.Configuration, "MESH_SYNC_BYTES_PER_SECOND", "Mesh:SyncBytesPerSecond")));
+builder.Services.AddSingleton<SyncBandwidth>();
+builder.Services.AddSingleton<MediaBandwidth>();
+builder.Services.AddSingleton<MediaChannelBroker>();
 builder.Services.AddSingleton<MeshRouter>();
 builder.Services.AddSingleton<RelayFrameDedup>();
 builder.Services.AddRelayMessaging(messagingOptions, inboxStore, adminStore);
@@ -161,6 +163,8 @@ builder.Services.AddSignalR(o =>
     // The relay forwards opaque frames; the ciphertext ceiling is the protocol transport limit.
     // A small headroom covers SignalR/JSON envelope overhead around the frame itself.
     o.MaximumReceiveMessageSize = OnlineReplicationLimits.MaxTransportBytes + 64 * 1024;
+    // A paced upload must not block dispatch of chat, live progress or another device's stream.
+    o.StreamBufferCapacity = SyncStreamReply.Window;
     o.EnableDetailedErrors = false;
 });
 
@@ -184,6 +188,8 @@ builder.Services.AddRateLimiter(o =>
 });
 
 var app = builder.Build();
+if (backplane is RedisBackplane)
+    app.Logger.LogWarning("files.v2 requires a single Relay process. Redis does not share media channels or media byte budgets.");
 #if MESH_TEST_RELAY_FAULTS
 liveFaultStore.CleanupExpired();
 // Tests add admins in code: outside production, the test-relay build seeds its in-memory admin list.
@@ -223,7 +229,6 @@ app.MapPost(MessagePushProtocol.PeekRoute, async (
 
 // When another instance forwards an in-flight frame to this one, deliver it to the local sockets.
 var router = app.Services.GetRequiredService<MeshRouter>();
-var registry = app.Services.GetRequiredService<ConnectionRegistry>();
 var connectorCatalog = app.Services.GetRequiredService<Mesh.Relay.RelayConnectorCatalog>();
 var adminCenter = app.Services.GetRequiredService<RelayAdminCenter>();
 await backplane.StartAsync((toHandle, deliveryJson) =>
@@ -377,16 +382,14 @@ app.MapPost("/handles", async (RegisterHandleRequest req) =>
     var handle = Normalize(req.Handle);
     if (string.IsNullOrWhiteSpace(handle) || string.IsNullOrWhiteSpace(req.DevicePublicKey))
         return Results.BadRequest(new { error = "handle and devicePublicKey are required" });
-    if (req.ProtocolVersion != MeshProtocol.Version)
+    if (!MeshProtocol.Accepts(req.ProtocolVersion, req.FileTransport, req.SyncTransport))
     {
         app.Logger.LogWarning(
-            "register rejected for protocol {Actual} (required {Expected}): {Handle}",
-            req.ProtocolVersion,
-            MeshProtocol.Version,
-            handle);
+            "register rejected: expected protocol {Expected}, files.v2 and sync.stream.v1, got protocol {Actual}",
+            MeshProtocol.Version, req.ProtocolVersion);
         return Results.BadRequest(new
         {
-            error = $"protocol version {MeshProtocol.Version} is required",
+            error = $"protocol version {MeshProtocol.Version}, {ReplicationFeatures.Files} and {ReplicationFeatures.Sync} are required",
             required = MeshProtocol.Version,
             actual = req.ProtocolVersion
         });
@@ -843,10 +846,7 @@ app.MapDelete("/handles/{handle}/devices/{deviceId}", async (
         return Results.Conflict(new { error = "device revocation did not complete" });
     }
 
-    registry.RevokeDevice(key, deviceId);
-    await backplane.ClearDevicePresenceAsync(key, deviceId);
-    if (registry.ConnectionsFor(key).Count == 0)
-        await backplane.ClearPresenceAsync(key);
+    await router.RevokePresenceAsync(key, deviceId, result.AuthGeneration);
     app.Logger.LogInformation(
         "device revoked: {Handle}/{DeviceId}",
         key,
@@ -1238,6 +1238,8 @@ app.MapGet("/u/{handle}", (string handle) =>
 app.MapRelayAdminEndpoints(messagingOptions.AdminEndpointEnabled);
 
 // ---- SignalR transport hub ------------------------------------------------
+app.UseWebSockets();
+app.MapGet(MediaChannelProtocol.Route, (HttpContext context, MediaChannelBroker broker) => broker.AcceptAsync(context));
 app.MapHub<MeshHub>(MeshHubProtocol.Route);
 
 app.Run();

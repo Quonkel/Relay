@@ -224,7 +224,7 @@ public sealed class RedisBackplane : IBackplane
                         routed.CorrelationId,
                         receipt.Outcome == BackplaneDeliveryOutcome.Delivered,
                         uncertain,
-                        receipt.PreviewReply)))
+                        receipt.PreviewReply, receipt.SyncRetry)))
                 .ConfigureAwait(false);
         }
         catch
@@ -247,7 +247,7 @@ public sealed class RedisBackplane : IBackplane
                         : ack.Uncertain
                             ? BackplaneDeliveryOutcome.Uncertain
                             : BackplaneDeliveryOutcome.NotDelivered,
-                    ack.PreviewReply));
+                    ack.PreviewReply, ack.SyncRetry));
         }
         catch (JsonException)
         {
@@ -286,5 +286,6 @@ public sealed class RedisBackplane : IBackplane
         [property: System.Text.Json.Serialization.JsonPropertyName("correlationId")] string CorrelationId,
         [property: System.Text.Json.Serialization.JsonPropertyName("delivered")] bool Delivered,
         [property: System.Text.Json.Serialization.JsonPropertyName("uncertain")] bool Uncertain = false,
-        [property: System.Text.Json.Serialization.JsonPropertyName("previewReply")] string? PreviewReply = null);
+        [property: System.Text.Json.Serialization.JsonPropertyName("previewReply")] string? PreviewReply = null,
+        [property: System.Text.Json.Serialization.JsonPropertyName("syncRetry")] OnlineRelaySendResult? SyncRetry = null);
 }

@@ -343,6 +343,25 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         }
     }
 
+    public async Task<StoredAuditEntry?> FindAuditAsync(string id, CancellationToken ct = default)
+    {
+        await EnsureInitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var result = await adminContainer.ReadItemAsync<AuditDoc>(
+                id, new PartitionKey(AuditPartition), cancellationToken: ct).ConfigureAwait(false);
+            return ToEntry(result.Resource);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
+    private static StoredAuditEntry ToEntry(AuditDoc doc)
+        => new(doc.Id, DateTimeOffset.FromUnixTimeMilliseconds(doc.AtMs), doc.Admin, doc.AdminDevice,
+            doc.Action, doc.Target, doc.Before, doc.After, doc.OperationId);
+
     public async Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(entry);
@@ -375,8 +394,7 @@ public sealed partial class CosmosRelayStore : IInboxStore, IRelayAdminStore
         while (iterator.HasMoreResults && entries.Count == 0)
         {
             var page = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
-            entries.AddRange(page.Select(doc => new StoredAuditEntry(doc.Id, DateTimeOffset.FromUnixTimeMilliseconds(doc.AtMs),
-                doc.Admin, doc.AdminDevice, doc.Action, doc.Target, doc.Before, doc.After, doc.OperationId)));
+            entries.AddRange(page.Select(ToEntry));
             continuation = page.ContinuationToken;
         }
         return new AuditPage(entries, string.IsNullOrEmpty(continuation) ? null : EncodeCursor(continuation));

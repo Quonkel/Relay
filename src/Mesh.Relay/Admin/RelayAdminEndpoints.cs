@@ -50,6 +50,18 @@ public static class RelayAdminEndpoints
         admin.MapPost("/totals", (HttpContext context, CancellationToken aborted) => HandleAsync(context, aborted, async (call, ct) =>
             Ok(await call.Center.TotalsAsync(call.Read<RelayAdminTotalsRequest>()?.Scope, ct).ConfigureAwait(false))));
 
+        admin.MapPost("/media-bandwidth", (HttpContext context, CancellationToken aborted) => HandleAsync(context, aborted, (call, ct) =>
+        {
+            var request = call.Read<RelayAdminMediaRequest>() ?? throw new ArgumentException("No request.");
+            return ChangeAsync(call, request.OperationId, () => call.Center.SetMediaBandwidthAsync(call.Admin, request, ct));
+        }));
+
+        admin.MapPost("/sync-bandwidth", (HttpContext context, CancellationToken aborted) => HandleAsync(context, aborted, (call, ct) =>
+        {
+            var request = call.Read<RelayAdminSyncRequest>() ?? throw new ArgumentException("No request.");
+            return ChangeAsync(call, request.OperationId, () => call.Center.SetSyncBandwidthAsync(call.Admin, request, ct));
+        }));
+
         admin.MapPost("/inbox", (HttpContext context, CancellationToken aborted) => HandleAsync(context, aborted, (call, ct) =>
         {
             var request = call.Read<RelayAdminInboxRequest>() ?? throw new ArgumentException("No request.");

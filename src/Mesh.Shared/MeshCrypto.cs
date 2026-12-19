@@ -227,7 +227,6 @@ public static class MessageCrypto
         if (!Enum.IsDefined(purpose)) return new(MessageDecryptOutcome.UnsupportedFormat);
         int? wireLimit = purpose switch
         {
-            MessagePayloadPurpose.DurableEvent => OnlineReplicationLimits.MaxBatchBytes - 256,
             MessagePayloadPurpose.TopicProgress => MessageLimits.MaxEnvelopeBodyBytes,
             _ => null
         };

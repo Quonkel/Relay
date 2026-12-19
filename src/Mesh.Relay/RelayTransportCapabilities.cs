@@ -30,7 +30,10 @@ public sealed record RelayTransportCapabilities(
     bool OnlineNotificationPreviews = true,
     bool MessagesV2 = false,
     bool MessageInbox = false,
-    bool AdminEndpoint = false)
+    bool AdminEndpoint = false,
+    string? FileTransport = null,
+    string? SyncTransport = null,
+    bool PresenceSnapshots = false)
 {
     public static RelayTransportCapabilities Current(bool metadataStore, bool adminEndpoint = false)
         => new(
@@ -53,5 +56,8 @@ public sealed record RelayTransportCapabilities(
             FanoutProtocol.MaxRecipients,
             MessagesV2: true,
             MessageInbox: true,
-            AdminEndpoint: adminEndpoint);
+            AdminEndpoint: adminEndpoint,
+            FileTransport: ReplicationFeatures.Files,
+            SyncTransport: ReplicationFeatures.Sync,
+            PresenceSnapshots: true);
 }

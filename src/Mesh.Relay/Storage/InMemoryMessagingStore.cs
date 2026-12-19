@@ -157,6 +157,11 @@ public sealed class InMemoryMessagingStore(TimeProvider? clock = null) : IInboxS
         return Task.CompletedTask;
     }
 
+    public Task<StoredAuditEntry?> FindAuditAsync(string id, CancellationToken ct = default)
+    {
+        lock (audit) return Task.FromResult(audit.FirstOrDefault(row => row.Id == id));
+    }
+
     public Task AppendAuditAsync(StoredAuditEntry entry, CancellationToken ct = default)
     {
         lock (audit)

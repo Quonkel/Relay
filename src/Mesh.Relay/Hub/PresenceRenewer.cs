@@ -1,4 +1,3 @@
-using Mesh.Relay.Backplane;
 using Mesh.Relay.Messages;
 
 namespace Mesh.Relay.Hub;
@@ -12,9 +11,10 @@ namespace Mesh.Relay.Hub;
 /// </summary>
 public sealed class PresenceRenewer(
     ConnectionRegistry registry,
-    IBackplane backplane,
+    MeshRouter router,
     RelayLastOnline lastOnline,
-    TimeProvider clock) : BackgroundService
+    TimeProvider clock,
+    ILogger<PresenceRenewer> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -26,13 +26,14 @@ public sealed class PresenceRenewer(
                 foreach (var handle in registry.LocalHandles())
                 {
                     lastOnline.Seen(handle);
-                    await backplane.SetPresenceAsync(handle, stoppingToken);
+                    await router.RenewPresenceAsync(handle, stoppingToken);
                 }
-                foreach (var (handle, deviceId) in registry.LocalDevices())
-                    await backplane.SetDevicePresenceAsync(handle, deviceId, stoppingToken);
             }
-            catch (OperationCanceledException) { break; }
-            catch { /* transient backplane hiccup: try again next tick */ }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex) when (ex is StackExchange.Redis.RedisException or TimeoutException or IOException)
+            {
+                logger.LogWarning(ex, "Presence renewal failed; retrying on the next lease interval.");
+            }
         }
     }
 }

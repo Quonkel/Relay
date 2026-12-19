@@ -4,7 +4,7 @@ using System.Text;
 namespace Mesh.Relay.Hub;
 
 /// <summary>
-/// The Protocol 9 relay connect challenge. The relay issues a fresh nonce at connect and the client
+/// The Protocol 11 relay connect challenge. The relay issues a fresh nonce at connect and the client
 /// signs the canonical string below with its device private key. Binding the handle, device id,
 /// protocol version, auth generation and custody head into the signed message makes the challenge
 /// replay-resistant AND proves the client is operating against current custody: a signature made for
@@ -16,8 +16,8 @@ namespace Mesh.Relay.Hub;
 /// </summary>
 public static class RelayConnectChallenge
 {
-    /// <summary>Domain tag pinning this canonical to the Protocol 9 relay connect challenge.</summary>
-    public const string Domain = "mesh.relay.connect.v9";
+    /// <summary>Domain tag pinning this canonical to the Protocol 11 relay connect challenge.</summary>
+    public const string Domain = Mesh.Shared.MeshProtocol.ConnectDomain;
 
     public static string Canonical(
         string nonce,

@@ -1,6 +1,7 @@
 using Mesh.Relay.Backplane;
 using Mesh.Relay.Hub;
 using Mesh.Relay.Storage;
+using Mesh.Relay.RateLimiting;
 using Mesh.Shared;
 
 namespace Mesh.Relay.Messages;
@@ -21,7 +22,9 @@ public sealed class RelayAdminCenter(
     IBackplane backplane,
     RelayMessagingOptions options,
     TimeProvider clock,
-    ILogger<RelayAdminCenter> logger)
+    ILogger<RelayAdminCenter> logger,
+    MediaBandwidth? media = null,
+    SyncBandwidth? sync = null)
 {
     private int InboxTtlHours => (int)Math.Round(options.InboxTtl.TotalHours);
 
@@ -34,7 +37,8 @@ public sealed class RelayAdminCenter(
     {
         ArgumentNullException.ThrowIfNull(admin);
         return new RelayAdminStatus(RelayAdminApi.Version, admin.Fingerprint, admin.Owner,
-            options.CostPerMillionRequestUnits, InboxTtlHours, usage.CurrentMonth, Announcements: false);
+            options.CostPerMillionRequestUnits, InboxTtlHours, usage.CurrentMonth, Announcements: false, MediaBandwidth: media is not null,
+            SyncBandwidth: sync is not null);
     }
 
     /// <summary>The caller's own inbox switch, for the Inbox row in Mesh Settings.</summary>
@@ -42,6 +46,22 @@ public sealed class RelayAdminCenter(
     {
         ArgumentNullException.ThrowIfNull(caller);
         return new MessageV2InboxStatus(caller.InboxEnabled, InboxTtlHours);
+    }
+
+    public Task<RelayAdminMediaPolicy> SetMediaBandwidthAsync(
+        StoredAdmin admin, RelayAdminMediaRequest request, CancellationToken ct)
+    {
+        RequireOperationId(request.OperationId);
+        if (media is null) throw new ArgumentException("Media bandwidth is unavailable on this Relay.");
+        return media.SetAsync(admin, request, ct);
+    }
+
+    public Task<RelayAdminSyncPolicy> SetSyncBandwidthAsync(
+        StoredAdmin admin, RelayAdminSyncRequest request, CancellationToken ct)
+    {
+        RequireOperationId(request.OperationId);
+        if (sync is null) throw new ArgumentException("Sync bandwidth is unavailable on this Relay.");
+        return sync.SetAsync(admin, request, ct);
     }
 
     // ---- Accounts and totals -------------------------------------------------------------------
@@ -205,10 +225,10 @@ public sealed class RelayAdminCenter(
     /// </summary>
     public async Task ForgetDeletedAccountAsync(string key, CancellationToken ct = default)
     {
-        foreach (var device in registry.RevokeUnauthorizedDevices(key, new HashSet<string>(StringComparer.Ordinal)))
-            await backplane.ClearDevicePresenceAsync(key, device, ct).ConfigureAwait(false);
-        await backplane.ClearPresenceAsync(key, ct).ConfigureAwait(false);
+        await MeshRouter.ForgetPresenceAsync(registry, backplane, key).ConfigureAwait(false);
         lastOnline.Forget(key);
+        media?.Forget(key);
+        sync?.Forget(key);
         await adminStore.DeleteLastOnlineAsync(key, ct).ConfigureAwait(false);
     }
 
@@ -387,7 +407,9 @@ public sealed class RelayAdminCenter(
             Math.Round(total.RequestUnits, 2),
             RelayAdminApi.EstimatedCostUsd(total.RequestUnits, options.CostPerMillionRequestUnits),
             online,
-            Latest(savedLastOnline, lastOnline.Pending(account.Handle)));
+            Latest(savedLastOnline, lastOnline.Pending(account.Handle)),
+            media is null ? null : (await media.ForAsync(account.Handle, ct).ConfigureAwait(false)).Policy,
+            sync is null ? null : (await sync.ForAsync(account.Handle, ct).ConfigureAwait(false)).Policy);
     }
 
     private static IReadOnlyList<string> Batch(string? operationId, IReadOnlyList<string>? handles)

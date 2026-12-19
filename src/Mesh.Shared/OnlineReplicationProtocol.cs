@@ -192,8 +192,6 @@ public static class OnlineReplicationProtocol
         if (e.Seq > long.MaxValue) { error = "Seq exceeds the storable range."; return false; }
         if (e.CreatedAtUnixMs < 0) { error = "CreatedAtUnixMs must be non-negative."; return false; }
         if (e.Ciphertext is null) { error = "Ciphertext is required."; return false; }
-        if (Encoding.UTF8.GetByteCount(e.Ciphertext) > OnlineReplicationLimits.MaxBatchBytes)
-        { error = "Ciphertext exceeds the per-event size bound."; return false; }
         if (!IsHex(e.ContentHash, OnlineReplicationLimits.HashHexLength)) { error = "ContentHash is malformed."; return false; }
         if (!IsHex(e.EventId, OnlineReplicationLimits.HashHexLength)) { error = "EventId is malformed."; return false; }
         if (!IsSignatureShape(e.Signature)) { error = "Signature is malformed."; return false; }
@@ -201,14 +199,12 @@ public static class OnlineReplicationProtocol
         return true;
     }
 
-    /// <summary>Validates a batch against op-count, size and single-origin invariants.</summary>
+    /// <summary>Checks event identities and single-origin invariants independently of any network write.</summary>
     public static bool ValidateBatch(ReplicationBatch batch, out string error)
     {
         error = "";
         if (batch is null) { error = "Batch is null."; return false; }
         if (batch.Events is null || (batch.Events.Count == 0 && batch.Skipped is null)) { error = "Batch has no events."; return false; }
-        if (batch.Events.Count > OnlineReplicationLimits.MaxBatchOps) { error = "Batch exceeds the op-count limit."; return false; }
-        long size = 0;
         foreach (var e in batch.Events)
         {
             if (!ValidateEventShape(e, out error)) return false;
@@ -216,9 +212,7 @@ public static class OnlineReplicationProtocol
             { error = "Batch mixes origin devices."; return false; }
             if (!string.Equals(e.LogEpoch, batch.LogEpoch, StringComparison.Ordinal))
             { error = "Batch mixes log epochs."; return false; }
-            size += Encoding.UTF8.GetByteCount(e.Ciphertext) + 256;
         }
-        if (size > OnlineReplicationLimits.MaxBatchBytes) { error = "Batch exceeds the byte-size limit."; return false; }
         return batch.Skipped is null || ValidateSkip(batch, batch.Skipped, out error);
     }
 
@@ -398,17 +392,6 @@ public static class OnlineReplicationProtocol
             if (snapshot.SnapshotThrough > offer.AvailableThrough)
             { error = "SnapshotThrough exceeds AvailableThrough."; return false; }
         }
-        return true;
-    }
-
-    /// <summary>Validates advertised flow credits and per-batch bounds.</summary>
-    public static bool ValidateFlow(ReplicationFlow flow, out string error)
-    {
-        error = "";
-        if (flow is null) { error = "Flow is null."; return false; }
-        if (flow.Credits < 0) { error = "Credits must be non-negative."; return false; }
-        if (flow.MaxBatchOps is <= 0 or > OnlineReplicationLimits.MaxBatchOps) { error = "MaxBatchOps is out of bounds."; return false; }
-        if (flow.MaxBatchBytes is <= 0 or > OnlineReplicationLimits.MaxBatchBytes) { error = "MaxBatchBytes is out of bounds."; return false; }
         return true;
     }
 
@@ -636,6 +619,37 @@ public static class OnlineReplicationProtocol
     // Persistence receipts.
     // -----------------------------------------------------------------------
 
+    public static string PositionsCanonical(
+        string account, string sessionId, string sender, string receiver, string nonce, string peerNonce,
+        long generation, string custodyHead, ReplicationPositions positions)
+    {
+        var fields = new List<string?>
+        {
+            "mesh.sync.positions.11", account, sessionId, sender, receiver, nonce, peerNonce,
+            generation.ToString(CultureInfo.InvariantCulture), custodyHead,
+            positions.Revision.ToString(CultureInfo.InvariantCulture), positions.ReplyRequested ? "1" : "0",
+            positions.Logs.Count.ToString(CultureInfo.InvariantCulture)
+        };
+        foreach (var log in positions.Logs)
+        {
+            fields.Add(log.OriginDeviceId);
+            fields.Add(log.LogEpoch);
+            fields.Add(log.Contiguous.ToString(CultureInfo.InvariantCulture));
+            fields.Add(Convert.ToBase64String(log.AheadBits));
+            fields.Add(log.AvailableFrom.ToString(CultureInfo.InvariantCulture));
+            fields.Add(log.AvailableThrough.ToString(CultureInfo.InvariantCulture));
+            fields.Add(log.Supplier);
+        }
+        return Canonical(fields.ToArray());
+    }
+
+    // The existing receipt proof slot in SQLCipher holds this account-bound digest in Protocol 11.
+    // No event grouping, transport boundary or session lifetime enters a durable signature.
+    public static string SavedPositionHash(
+        string account, string receiver, string origin, string epoch, ulong through, string? snapshotHash = null)
+        => HashText(Canonical("mesh.sync.saved.11", account, receiver, origin, epoch,
+            through.ToString(CultureInfo.InvariantCulture), snapshotHash));
+
     /// <summary>Canonical string a receiver signs to acknowledge durable persistence.</summary>
     public static string ReceiptCanonical(
         string receiverDeviceId,
@@ -643,7 +657,7 @@ public static class OnlineReplicationProtocol
         string logEpoch,
         ulong throughSeq,
         string cursorHash,
-        string batchHash)
+        string proofHash)
     {
         return Canonical(
             "mesh.rcpt",
@@ -653,7 +667,7 @@ public static class OnlineReplicationProtocol
             logEpoch,
             throughSeq.ToString(CultureInfo.InvariantCulture),
             cursorHash,
-            batchHash);
+            proofHash);
     }
 
     /// <summary>Deterministic hash of the exact ordered event range represented by a snapshot manifest.</summary>
@@ -674,22 +688,10 @@ public static class OnlineReplicationProtocol
         return HashText(Canonical(fields.ToArray()));
     }
 
-    /// <summary>Deterministic hash of a batch's ordered event ids.</summary>
-    public static string ComputeBatchHash(ReplicationBatch batch)
-    {
-        var fields = new List<string?>
-        {
-            "mesh.batch",
-            batch.OriginDeviceId,
-            batch.LogEpoch
-        };
-        foreach (var e in batch.Events)
-        {
-            fields.Add(e.Seq.ToString(CultureInfo.InvariantCulture));
-            fields.Add(e.EventId);
-        }
-        return HashText(Canonical(fields.ToArray()));
-    }
+    public static PersistenceReceipt CreateSavedReceipt(string account, string receiver, string origin,
+        ReplicationCursorEntry cursor, string privateKey, string? snapshotHash = null)
+        => CreateReceipt(receiver, origin, cursor.LogEpoch, cursor.Contiguous, ComputeCursorHash(cursor),
+            SavedPositionHash(account, receiver, origin, cursor.LogEpoch, cursor.Contiguous, snapshotHash), privateKey);
 
     /// <summary>Builds a signed persistence receipt.</summary>
     public static PersistenceReceipt CreateReceipt(
@@ -698,12 +700,12 @@ public static class OnlineReplicationProtocol
         string logEpoch,
         ulong throughSeq,
         string cursorHash,
-        string batchHash,
+        string proofHash,
         string receiverPrivateKeyB64)
     {
-        var canonical = ReceiptCanonical(receiverDeviceId, originDeviceId, logEpoch, throughSeq, cursorHash, batchHash);
+        var canonical = ReceiptCanonical(receiverDeviceId, originDeviceId, logEpoch, throughSeq, cursorHash, proofHash);
         var signature = Sign(receiverPrivateKeyB64, canonical);
-        return new PersistenceReceipt(receiverDeviceId, originDeviceId, logEpoch, throughSeq, cursorHash, batchHash, signature);
+        return new PersistenceReceipt(receiverDeviceId, originDeviceId, logEpoch, throughSeq, cursorHash, proofHash, signature);
     }
 
     /// <summary>Verifies a persistence receipt signature against the receiver's public key.</summary>
@@ -712,11 +714,11 @@ public static class OnlineReplicationProtocol
         if (receipt is null) return false;
         if (receipt.ThroughSeq > long.MaxValue) return false;
         if (!IsHex(receipt.CursorHash, OnlineReplicationLimits.HashHexLength)) return false;
-        if (!IsHex(receipt.BatchHash, OnlineReplicationLimits.HashHexLength)) return false;
+        if (!IsHex(receipt.ProofHash, OnlineReplicationLimits.HashHexLength)) return false;
         if (!IsSignatureShape(receipt.Signature)) return false;
         var canonical = ReceiptCanonical(
             receipt.ReceiverDeviceId, receipt.OriginDeviceId, receipt.LogEpoch,
-            receipt.ThroughSeq, receipt.CursorHash, receipt.BatchHash);
+            receipt.ThroughSeq, receipt.CursorHash, receipt.ProofHash);
         return MeshCrypto.Verify(receiverPublicKeyB64, canonical, receipt.Signature);
     }
 

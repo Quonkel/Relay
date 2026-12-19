@@ -1,6 +1,6 @@
 namespace Mesh.Shared;
 
-// Mesh online-only replication contracts (protocol version 9).
+// Mesh online-only replication contracts (Protocol 11).
 //
 // The relay is an online-only, opaque authenticated forwarder: it never persists
 // message payloads. Devices own an immutable event log in their local encrypted
@@ -18,11 +18,11 @@ public static class OnlineReplicationLimits
     /// <summary>Absolute ceiling for any single transport frame handed to the relay.</summary>
     public const int MaxTransportBytes = 12 * 1024 * 1024;
 
-    /// <summary>Maximum number of events carried in one replication batch.</summary>
-    public const int MaxBatchOps = 64;
+    /// <summary>Preferred write size, independent of logical event size and the live account rate.</summary>
+    public const int SyncWriteBytes = 64 * 1024;
 
-    /// <summary>Maximum encoded size of one replication batch.</summary>
-    public const int MaxBatchBytes = 4 * 1024 * 1024;
+    /// <summary>Page size for local journal reads, not a wire limit.</summary>
+    public const int JournalPageSize = 64;
 
     /// <summary>Maximum number of sequence ranges a single request may carry.</summary>
     public const int MaxRangeRequests = 128;
@@ -50,13 +50,13 @@ public static class OnlineReplicationLimits
 /// <summary>
 /// A frame submitted by a client to the relay for opaque forwarding. The relay
 /// authenticates the caller, stamps sender identity on delivery, and never inspects
-/// or stores <see cref="Ciphertext"/>.
+/// or stores <see cref="Ciphertext"/>. Preserve the opaque <see cref="FrameId"/> verbatim on
+/// delivery and on retries of the same write. It is not an event or session identifier.
 /// </summary>
 public sealed record OnlineRelayFrame(
     string ToHandle,
     string? ToDevice,
     string FrameId,
-    string PushClass,
     string Ciphertext);
 
 /// <summary>
@@ -70,14 +70,22 @@ public sealed record OnlineRelayDelivery(
     string ToHandle,
     string? ToDevice,
     string FrameId,
-    string PushClass,
     string Ciphertext);
 
 /// <summary>Result the relay returns for a submitted <see cref="OnlineRelayFrame"/>.</summary>
 public sealed record OnlineRelaySendResult(
     bool Accepted,
     string Code,
-    int? RetryAfterMs = null);
+    int? RetryAfterMs = null,
+    int? WriteBytes = null);
+
+/// <summary>Releases transient upload capacity, or ends the stream. Neither proves persistence.</summary>
+public sealed record SyncStreamReply(int Released, OnlineRelaySendResult? Result = null)
+{
+    // At most 128 writes or 512 KiB, whichever fills first. This is a window, not a rate.
+    public const int Window = 128;
+    public static int Cost(int bytes) => (bytes + 4095) / 4096;
+}
 
 /// <summary>Result codes carried by <see cref="OnlineRelaySendResult.Code"/>.</summary>
 public static class OnlineRelaySendCodes
@@ -124,27 +132,19 @@ public static class OnlineWakeCodes
 public static class OnlineRelayMethods
 {
     public const string Relay = "Relay";
+    public const string RelayStream = "RelayStream";
+    public const string SyncCapacity = "SyncCapacity";
     public const string ResolvePresence = "ResolvePresence";
     public const string Deliver = "Deliver";
     public const string PresenceChanged = "PresenceChanged";
     public const string Wake = "Wake";
 }
 
-/// <summary>Push urgency classes carried on a frame so the relay can pick a wake strategy.</summary>
+/// <summary>Wake notifications are separate from live sync writes.</summary>
 public enum PushWakeMode
 {
     SyncOnly,
     AlertAndSync
-}
-
-public static class OnlinePushClasses
-{
-    public const string Silent = "silent";
-    public const string Normal = "normal";
-    public const string High = "high";
-
-    public static bool IsKnown(string? pushClass)
-        => pushClass is Silent or Normal or High;
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +156,7 @@ public enum E2EFrameKind
 {
     SessionInit = 0,
     SessionAck = 1,
+    // Reserved numbers. Direct sync never negotiates or consumes legacy offers, requests or batches.
     Offer = 2,
     Request = 3,
     Batch = 4,
@@ -165,13 +166,23 @@ public enum E2EFrameKind
     ReadWatermark = 8,
     Custody = 9,
     Viewing = 10,
-    /// <summary>Asks which files a device holds in full, or answers that question (file.have.v1).</summary>
-    FileHave = 11,
-    /// <summary>Asks for stored file bytes by id and offset (file.request.v1).</summary>
-    FileRequest = 12,
-    /// <summary>Carries one piece of a stored file (file.chunk.v1).</summary>
-    FileChunk = 13,
+    // Values 11-13 belonged to the retired event-socket file transport. Never reuse them.
+    Positions = 14,
+    Event = 15,
+    Skipped = 16,
 }
+
+public sealed record ReplicationPosition(
+    string OriginDeviceId, string LogEpoch, ulong Contiguous, byte[] AheadBits,
+    ulong AvailableFrom, ulong AvailableThrough, string? Supplier = null);
+
+public sealed record ReplicationPositions(
+    long Revision, IReadOnlyList<ReplicationPosition> Logs, string Signature, bool ReplyRequested = false);
+
+public sealed record StreamedEvent(ReplicationEvent Event, bool More);
+
+/// <summary>Receiver-specific repair, never required to stream ordinary changes.</summary>
+public sealed record ReplicationSnapshot(ReplicationSnapshotManifest Manifest, IReadOnlyList<ReplicationEvent> Events);
 
 /// <summary>
 /// Optional session features. Advertised unsigned in the session handshake; older versions ignore
@@ -188,20 +199,19 @@ public static class ReplicationFeatures
     /// </summary>
     public const string ScopedLogs = "scoped-logs.v1";
 
-    /// <summary>
-    /// The device keeps files (media items) and serves them to the account's other devices with
-    /// <see cref="E2EFrameKind.FileHave"/>, <see cref="E2EFrameKind.FileRequest"/> and
-    /// <see cref="E2EFrameKind.FileChunk"/> frames.
-    /// </summary>
-    public const string Files = "files.v1";
+    /// <summary>Media uses a separate, authenticated binary channel.</summary>
+    public const string Files = "files.v2";
+
+    /// <summary>Ordered uploads with bounded dispatch and per-destination disconnects.</summary>
+    public const string Sync = "sync.stream.v1";
 }
 
 /// <summary>
-/// The outer end-to-end frame. <see cref="Payload"/> is the encrypted, self-describing
-/// body for the given <see cref="Kind"/> and replication <see cref="SessionId"/>.
+/// Client-side plaintext. Encrypt this entire record to the peer before sending any bytes.
+/// A signed event inside <see cref="Payload"/> retains its own durable encryption.
 /// </summary>
 public sealed record E2EFrame(
-    E2EFrameKind Kind,
+    [property: System.Text.Json.Serialization.JsonRequired] E2EFrameKind Kind,
     string SessionId,
     string Payload);
 
@@ -351,7 +361,7 @@ public sealed record ReplicationRequest(
     IReadOnlyList<ReplicationRange> Ranges);
 
 /// <summary>
-/// A bounded batch of events from one origin log. <see cref="Skipped"/> covers positions withheld
+/// A local collection of events from one origin log. <see cref="Skipped"/> covers positions withheld
 /// from a receiver in another account; a batch may carry only skipped ranges.
 /// </summary>
 public sealed record ReplicationBatch(
@@ -381,14 +391,8 @@ public sealed record PersistenceReceipt(
     string LogEpoch,
     ulong ThroughSeq,
     string CursorHash,
-    string BatchHash,
+    string ProofHash,
     string Signature);
-
-/// <summary>Flow-control credits and per-batch bounds a peer advertises.</summary>
-public sealed record ReplicationFlow(
-    int Credits,
-    int MaxBatchOps,
-    int MaxBatchBytes);
 
 /// <summary>A request to fully resynchronise an origin log from a given sequence.</summary>
 public sealed record ReplicationResyncRequest(
