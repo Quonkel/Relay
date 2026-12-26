@@ -1,5 +1,4 @@
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -14,7 +13,6 @@ using Mesh.Relay.Messages;
 using Mesh.Relay.OAuth;
 using Mesh.Relay.Push;
 using Mesh.Relay.Observability;
-using Mesh.Relay.Quota;
 using Mesh.Relay.RateLimiting;
 using Mesh.Relay.Storage;
 using Mesh.Shared;
@@ -37,7 +35,7 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.W
 var clock = TimeProvider.System;
 
 // Cap REST request bodies. Message attachments travel over the hub (WebSocket), not REST, so
-// REST payloads (registration, link, token broker, model prompt) are always small.
+// REST payloads (registration, link, token broker) are always small.
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 512 * 1024);
 
 // ---- Metadata storage + directed backplane (config-gated, in-memory by default) ------
@@ -67,12 +65,6 @@ IRelayAdminStore adminStore = (IRelayAdminStore)inboxStore;
 IBackplane backplane = string.IsNullOrWhiteSpace(redisConn)
     ? new InMemoryBackplane(clock)
     : new RedisBackplane(redisConn);
-
-// Durable per-handle free-model quota: Redis in production (exact + shared across replicas),
-// in-memory as the single-instance default.
-IQuotaStore quota = string.IsNullOrWhiteSpace(redisConn)
-    ? new InMemoryQuotaStore()
-    : new RedisQuotaStore(redisConn);
 
 var msgRatePerMin = int.TryParse(Config(builder.Configuration, "MESH_MSG_RATE_PER_MIN", "Mesh:MessageRatePerMinute"), out var rpm) ? rpm : 120;
 var msgBurst = int.TryParse(Config(builder.Configuration, "MESH_MSG_BURST", "Mesh:MessageBurst"), out var mb) ? mb : 30;
@@ -125,7 +117,6 @@ var liveFaultStore = new LiveFaultStore(new LiveFaultOptions
 builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(backplane);
 builder.Services.AddSingleton(clock);
-builder.Services.AddSingleton(quota);
 builder.Services.AddSingleton<IRateLimitStore>(rateLimitStore);
 builder.Services.AddSingleton<IHandleRatePolicyProvider>(ratePolicyProvider);
 builder.Services.AddSingleton<IMessageRateLimiter>(messageRateLimiter);
@@ -208,7 +199,6 @@ if (messagingOptions.AdminEndpointEnabled && !metadataStorage)
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 var brokerHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-var modelHttp = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
 
 app.UseRateLimiter();
 app.MapNotificationPreviews();
@@ -336,7 +326,6 @@ app.MapGet("/metrics", () =>
         offlineNacks = s.OfflineNacks,
         backplaneForwards = s.BackplaneForwards,
         pushWakes = s.PushWakes,
-        hostedModelCalls = s.HostedModelCalls,
         rateLimitRejections = s.RateLimitRejections,
         framesRejectedTooLarge = s.FramesRejectedTooLarge,
         connected = s.Connected,
@@ -628,114 +617,6 @@ app.MapPost("/connectors/{provider}/token", async (string provider, ConnectorTok
         return Results.Json(new { error = "provider token exchange failed", detail = body }, statusCode: StatusCodes.Status502BadGateway);
 
     return Results.Ok(new ConnectorTokenResponse(body));
-});
-
-// ---- Hosted free model proxy ---------------------------------------------
-// The relay holds the upstream model key server-side and proxies a completion so first-launch
-// users get a working model with no key of their own. Authenticated by device key, rate limited
-// per handle per day. Returns 503 when the relay has no model key configured.
-app.MapPost("/model/chat", async (HostedModelRequest req) =>
-{
-    var handleKey = Normalize(req.Handle);
-    var rec = await store.GetHandleAsync(handleKey);
-    if (rec is null || !rec.DevicePublicKeys.Contains(req.DevicePublicKey))
-        return Results.Json(new { error = "unknown device for handle" }, statusCode: StatusCodes.Status403Forbidden);
-
-    var promptHash = HostedModelProtocol.PromptHash(req.SystemPrompt, req.Messages);
-    if (!MeshCrypto.Verify(req.DevicePublicKey, HostedModelProtocol.Message(handleKey, promptHash), req.Signature))
-        return Results.BadRequest(new { error = "invalid signature" });
-
-    // The hosted free model is an OpenAI-compatible chat endpoint (OpenRouter by default). Only a
-    // key + endpoint are needed; there is no provider branching. Tools execute on the client,
-    // so the relay just forwards tool definitions and returns the model's tool_calls.
-    var apiKey = Config(app.Configuration, "MODEL_API_KEY", "Model:ApiKey");
-    var endpoint = Config(app.Configuration, "MODEL_ENDPOINT", "Model:Endpoint") ?? "https://openrouter.ai/api";
-    if (string.IsNullOrWhiteSpace(apiKey))
-        return Results.Json(new { error = "hosted model not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-
-    // Durable per-handle daily TOKEN quota (Redis in prod). Tokens are the primary cost currency,
-    // so metering counts the upstream-reported token usage, not the request count. Check the
-    // running daily total before serving; only successful completions add to it below.
-    var tokenLimit = long.TryParse(Config(app.Configuration, "MODEL_DAILY_TOKEN_LIMIT", "Model:DailyTokenLimit"), out var tl) ? tl : 100000L;
-    var usedTokens = await quota.GetDailyAsync(handleKey);
-    if (tokenLimit > 0 && usedTokens >= tokenLimit)
-        return Results.Json(new { error = "daily free-model token limit reached" }, statusCode: StatusCodes.Status429TooManyRequests);
-
-    var model = Config(app.Configuration, "MODEL_NAME", "Model:Model") ?? "openrouter/auto";
-
-    try
-    {
-        // Build messages with tool support: an assistant turn may carry tool_calls, and a
-        // "tool" role message carries a tool result (tool_call_id + content).
-        var messages = new List<object> { new { role = "system", content = req.SystemPrompt } };
-        foreach (var m in req.Messages)
-        {
-            if (m.Role == "tool" && m.ToolCallId is not null)
-                messages.Add(new { role = "tool", tool_call_id = m.ToolCallId, content = m.Content });
-            else if (m.Role == "assistant" && !string.IsNullOrWhiteSpace(m.ToolCallsJson))
-                messages.Add(new { role = "assistant", content = (string?)m.Content, tool_calls = JsonDocument.Parse(m.ToolCallsJson!).RootElement.Clone() });
-            else
-                messages.Add(new { role = m.Role == "assistant" ? "assistant" : "user", content = m.Content });
-        }
-
-        // Output-token cap for the upstream call. The client may request a larger budget (e.g. for
-        // building a whole widget document); clamp it to a sane server-side ceiling so the free tier
-        // cannot be pushed into unbounded generations, and default to a reasonable size when unset.
-        const int DefaultMaxTokens = 2048;
-        const int MaxAllowedTokens = 20480;
-        var maxTokens = req.MaxTokens <= 0 ? DefaultMaxTokens : Math.Min(req.MaxTokens, MaxAllowedTokens);
-
-        object payload = new { model, messages, max_tokens = maxTokens };
-        if (!string.IsNullOrWhiteSpace(req.ToolsJson))
-            payload = new { model, messages, max_tokens = maxTokens, tools = JsonDocument.Parse(req.ToolsJson!).RootElement.Clone() };
-
-        using var upstream = new HttpRequestMessage(HttpMethod.Post, $"{endpoint.TrimEnd('/')}/v1/chat/completions");
-        upstream.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        // OpenRouter uses these optional headers for app attribution/ranking; harmless on other
-        // OpenAI-compatible providers, which ignore unknown headers.
-        upstream.Headers.TryAddWithoutValidation("HTTP-Referer", "https://meshrelay.net");
-        upstream.Headers.TryAddWithoutValidation("X-Title", "Mesh");
-        upstream.Content = JsonContent.Create(payload);
-
-        using var resp = await modelHttp.SendAsync(upstream);
-        var body = await resp.Content.ReadAsStringAsync();
-        if (!resp.IsSuccessStatusCode)
-        {
-            if (ModelContextError.IsConfirmed(resp.StatusCode, body))
-                return Results.Json(new { error = new { code = "context_length_exceeded", message = "The provider rejected the input context." } },
-                    statusCode: StatusCodes.Status400BadRequest);
-            // Upstream failure (bad/expired shared key, upstream rate limit, provider outage) is
-            // a server-side problem, not the user's fault: there is nothing to meter on failure,
-            // so surface a single "temporarily unavailable" status (503), distinct from the
-            // per-user 429.
-            app.Logger.LogWarning("hosted model upstream failed ({Status}): {Detail}", (int)resp.StatusCode, Trim(body));
-            return Results.Json(new { error = "hosted model temporarily unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
-        using var doc = JsonDocument.Parse(body);
-        var choice0 = doc.RootElement.GetProperty("choices")[0];
-        var respMsg = choice0.GetProperty("message");
-        var content = respMsg.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() ?? "" : "";
-        var finishReason = choice0.TryGetProperty("finish_reason", out var frEl) && frEl.ValueKind == JsonValueKind.String
-            ? frEl.GetString() : null;
-        string? toolCallsJson = null;
-        if (respMsg.TryGetProperty("tool_calls", out var tcs) && tcs.ValueKind == JsonValueKind.Array && tcs.GetArrayLength() > 0)
-            toolCallsJson = tcs.GetRawText();
-
-        // Meter the completion in tokens as reported by the upstream "usage" object. When
-        // total_tokens is absent, fall back to prompt + completion. Only successful completions
-        // are counted.
-        var (promptTokens, completionTokens, totalTokens) = ReadUsage(doc.RootElement);
-        await quota.AddDailyAsync(handleKey, totalTokens);
-        metrics.HostedModelCall();
-        app.Logger.LogInformation("hosted model call: {Handle} tokens={Tokens}", handleKey, totalTokens);
-        return Results.Ok(new HostedModelResponse(content, toolCallsJson, promptTokens, completionTokens, totalTokens, finishReason));
-    }
-    catch (Exception ex)
-    {
-        // Network/parse failure: there is nothing to meter, so just surface a 503.
-        app.Logger.LogWarning(ex, "hosted model proxy failed");
-        return Results.Json(new { error = "hosted model temporarily unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
 });
 
 app.MapGet("/handles/{handle}", async (string handle) =>
@@ -1032,7 +913,7 @@ app.MapLiveFaultAdminEndpoints(
 // A public directory of published services with usage-gated up/down voting. Publishing, unpublishing,
 // voting, and usage attestation are all authenticated with a device key registered under the acting
 // handle and a signature over the relevant canonical message (same device-key auth as the connector
-// broker / hosted model). Reads (list + get) are public: they expose only public metadata + relay
+// broker). Reads (list + get) are public: they expose only public metadata + relay
 // computed reputation, never private capability content.
 
 // Public discovery: list services, optionally filtered by a free-text query over name/description/
@@ -1249,8 +1130,6 @@ return;
 static string Normalize(string handle)
     => handle.Trim().TrimStart('@').ToLowerInvariant();
 
-static string Trim(string s) => s.Length > 300 ? s[..300] : s;
-
 static void SetSensitiveResponseHeaders(HttpContext context, string contentSecurityPolicy)
 {
     context.Response.Headers["Cache-Control"] = "no-store, max-age=0";
@@ -1309,24 +1188,6 @@ static ServiceListing ToListing(StoredService s)
         ServiceDirectoryProtocol.WilsonScore(up, down),
         false,
         s.PublishedAt);
-}
-
-// Reads the OpenAI-compatible "usage" object from an upstream chat completion. Returns prompt,
-// completion, and total token counts, defaulting each to 0 when absent. When total_tokens is
-// missing it falls back to prompt + completion.
-static (int prompt, int completion, int total) ReadUsage(JsonElement root)
-{
-    if (!root.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
-        return (0, 0, 0);
-
-    static int Read(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : 0;
-
-    var prompt = Read(usage, "prompt_tokens");
-    var completion = Read(usage, "completion_tokens");
-    var total = Read(usage, "total_tokens");
-    if (total == 0) total = prompt + completion;
-    return (prompt, completion, total);
 }
 
 // Config lookup: environment variable first, then configuration key.

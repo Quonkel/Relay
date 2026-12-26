@@ -598,62 +598,6 @@ public sealed record PresenceConfirmed(
     string RelayInstanceId,
     AccountPresenceSnapshot? Presence = null);
 
-
-
-/// <summary>
-/// A request to the relay-hosted free model. The relay holds the upstream model key
-/// server-side and proxies the completion, rate limited per handle, so first-launch users
-/// get a working model with no key of their own. The caller proves it owns a device key
-/// registered under its handle (same device-key auth as the connector broker).
-/// Signature is over <c>hosted-model|handle|promptHash</c> by the device key.
-/// </summary>
-public record HostedModelRequest(
-    string Handle,
-    string DevicePublicKey,
-    string Signature,
-    string SystemPrompt,
-    IReadOnlyList<HostedModelMessage> Messages,
-    string? ToolsJson = null,
-    int MaxTokens = 0);
-
-/// <summary>
-/// A single message in a hosted-model conversation. <see cref="ToolCallsJson"/> carries an
-/// assistant turn's raw OpenAI tool_calls array; a message with <see cref="ToolCallId"/> and
-/// Role "tool" carries a tool result. Both are null for ordinary user/assistant text.
-/// </summary>
-public record HostedModelMessage(string Role, string Content, string? ToolCallsJson = null, string? ToolCallId = null);
-
-/// <summary>
-/// The hosted model reply. <see cref="Content"/> is the assistant text; when the model wants to
-/// call tools, <see cref="ToolCallsJson"/> holds the raw OpenAI tool_calls array so the CLIENT
-/// can execute the tools locally (the relay never runs them) and continue the conversation.
-/// Token usage (as reported by the upstream model) is echoed back so the client can show a live
-/// token counter and so free-tier metering is done in tokens, the primary cost currency.
-/// <see cref="FinishReason"/> echoes the upstream stop reason (e.g. "length" when the output-token
-/// limit truncated the reply) so the client can reject a truncated answer instead of rendering it.
-/// </summary>
-public record HostedModelResponse(
-    string Content,
-    string? ToolCallsJson = null,
-    int PromptTokens = 0,
-    int CompletionTokens = 0,
-    int TotalTokens = 0,
-    string? FinishReason = null);
-
-/// <summary>Canonical strings for the hosted-model proxy signature.</summary>
-public static class HostedModelProtocol
-{
-    public static string Message(string handle, string promptHash)
-        => $"hosted-model|{LinkProtocol.Normalize(handle)}|{promptHash}";
-
-    public static string PromptHash(string systemPrompt, IEnumerable<HostedModelMessage> messages)
-    {
-        var joined = systemPrompt + "\n" + string.Join("\n", messages.Select(m => m.Role + ":" + m.Content));
-        return Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(joined)));
-    }
-}
-
 /// <summary>
 /// Metadata-only hints that let the relay compose a notification without inspecting encrypted content.
 /// A topic-response hint is valid only for a same-handle update targeted between two distinct devices.
@@ -1422,7 +1366,7 @@ public sealed record ServiceListing(
 
 /// <summary>
 /// Publish (or update) a service in the relay directory. Authenticated with a device key registered
-/// under the handle (same device-key auth as the connector broker / hosted model). The relay stores
+/// under the handle (same device-key auth as the connector broker). The relay stores
 /// only this public metadata; the actual capabilities run on the provider's client on invocation.
 /// Signature is over <see cref="ServiceDirectoryProtocol.PublishMessage"/> by the device key.
 /// </summary>

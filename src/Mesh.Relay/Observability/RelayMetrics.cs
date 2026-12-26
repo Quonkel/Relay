@@ -20,7 +20,6 @@ public sealed class RelayMetrics
     private long offlineNacks;
     private long backplaneForwards;
     private long pushWakes;
-    private long hostedModelCalls;
     private long rateLimitRejections;
     private long framesRejectedTooLarge;
     private long connected;
@@ -46,9 +45,6 @@ public sealed class RelayMetrics
     /// <summary>A contentless push wake was emitted for an offline target.</summary>
     public void PushWake() => Interlocked.Increment(ref pushWakes);
 
-    /// <summary>A hosted free-model completion was served.</summary>
-    public void HostedModelCall() => Interlocked.Increment(ref hostedModelCalls);
-
     /// <summary>A per-handle relay rate limit dropped a frame.</summary>
     public void RateLimitRejected() => Interlocked.Increment(ref rateLimitRejections);
 
@@ -68,7 +64,6 @@ public sealed class RelayMetrics
         Interlocked.Read(ref offlineNacks),
         Interlocked.Read(ref backplaneForwards),
         Interlocked.Read(ref pushWakes),
-        Interlocked.Read(ref hostedModelCalls),
         Interlocked.Read(ref rateLimitRejections),
         Interlocked.Read(ref framesRejectedTooLarge),
         Interlocked.Read(ref connected));
@@ -81,7 +76,6 @@ public readonly record struct RelayMetricsSnapshot(
     long OfflineNacks,
     long BackplaneForwards,
     long PushWakes,
-    long HostedModelCalls,
     long RateLimitRejections,
     long FramesRejectedTooLarge,
     long Connected);
