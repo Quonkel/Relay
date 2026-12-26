@@ -4,9 +4,8 @@
 #   docker run -p 8080:8080 mesh-relay
 #
 # The relay runs fully standalone with no external services: an in-memory handle
-# registry, presence and quota. Set REDIS_CONNECTION to make presence, quota and
-# cross-node routing durable/multi-replica, and MODEL_* to offer a hosted free
-# model. See SELF-HOSTING.md.
+# registry, presence and rate limits. Set REDIS_CONNECTION to share presence, rate
+# limits and message routing between replicas. See SELF-HOSTING.md.
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src

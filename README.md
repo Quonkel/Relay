@@ -41,7 +41,7 @@ Or with Docker Compose:
 docker compose up mesh-relay
 ```
 
-Durable + multi-replica (adds Redis for presence, quota and cross-node routing):
+Durable + multi-replica (adds Redis for presence, rate limits and cross-node routing):
 
 ```bash
 docker compose --profile redis up
@@ -57,18 +57,20 @@ dotnet run --project src/Mesh.Relay
 
 ## Configuration (all optional)
 
-With nothing set, the relay runs in-memory, single node, with no hosted model,
-which is the right setup for a private relay. Full reference in `SELF-HOSTING.md`.
+With nothing set, the relay runs in-memory, single node, which is the right setup
+for a private relay. Full reference in `SELF-HOSTING.md`.
 
 | Env var | Purpose | Default |
 |---|---|---|
 | `ASPNETCORE_URLS` | Listen address | `http://+:8080` |
-| `REDIS_CONNECTION` | Presence, quota, cross-node routing (multi-replica) | in-memory |
-| `MODEL_ENDPOINT` / `MODEL_API_KEY` / `MODEL_NAME` | Optional hosted free model (OpenAI-compatible) | none |
-| `MODEL_DAILY_TOKEN_LIMIT` | Per-handle daily token budget | `100000` |
+| `REDIS_CONNECTION` | Presence, rate limits, cross-node routing (multi-replica) | in-memory |
 | `MESH_MSG_RATE_PER_MIN` / `MESH_MSG_BURST` | Per-handle rate limit | `120` / `30` |
 | `CONNECTOR_{KEY}_CLIENT_ID` | Override a knowledge-connector OAuth client id (e.g. `CONNECTOR_DROPBOX_CLIENT_ID`) | built-in |
 | `CONNECTOR_{KEY}_SECRET` | The matching OAuth client secret (confidential providers only) | none |
+
+The relay never runs or forwards to an AI model. Each client uses its own: a free one on
+the device, or one with its own key. The `MODEL_*` settings of older relays do nothing;
+remove them and the key.
 
 ## Health and metrics
 

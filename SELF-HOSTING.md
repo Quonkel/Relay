@@ -29,7 +29,7 @@ docker compose up mesh-relay
 ```
 
 That starts a fully working relay on `http://localhost:8080` with in-memory storage
-(single node, no free model). Point a Mesh client at `http://localhost:8080` (or the
+(single node). Point a Mesh client at `http://localhost:8080` (or the
 machine's address on your network) in onboarding or Settings, Relay URL.
 
 For anything public you should terminate TLS in front of it (a reverse proxy such as
@@ -56,24 +56,20 @@ prefer (`ASPNETCORE_URLS` controls the listen address).
 
 All settings are environment variables (or the matching `Config:Key` in
 `appsettings.json`). Everything is optional: with none set, the relay runs
-in-memory, single node, with no hosted model.
+in-memory, single node.
 
 | Env var | Purpose | Default |
 |---|---|---|
 | `ASPNETCORE_URLS` | Listen address | `http://+:8080` (Docker) |
 | `COSMOS_CONNECTION` | Azure Cosmos connection string. When set, the handle registry, invites and offline inbox become durable. | in-memory |
 | `COSMOS_DB` | Cosmos database name | `mesh` |
-| `REDIS_CONNECTION` | Redis connection string. When set, presence, per-handle quota and cross-node message routing use Redis, so you can run multiple replicas. | in-memory |
-| `MODEL_ENDPOINT` | OpenAI-compatible base URL for an optional hosted free model (OpenAI, Groq, Together, a local server, and so on). | none |
-| `MODEL_API_KEY` | Key for `MODEL_ENDPOINT`. | none |
-| `MODEL_NAME` | Model id to call. | `llama-3.3-70b-versatile` |
-| `MODEL_DAILY_TOKEN_LIMIT` | Per-handle daily token budget for the free model. | `100000` |
+| `REDIS_CONNECTION` | Redis connection string. When set, presence, per-handle rate limits and cross-node message routing use Redis, so you can run multiple replicas. | in-memory |
 | `MESH_MSG_RATE_PER_MIN` | Per-handle message rate limit (steady). | `120` |
 | `MESH_MSG_BURST` | Per-handle burst capacity. | `30` |
 
-If you do not set `MODEL_*`, the relay simply has no free model: clients on your
-relay bring their own model key (or run one on-device), which is the recommended
-setup for a private relay.
+The relay never runs or forwards to an AI model. Each client uses its own: a free one on
+the device, or one with its own key. The `MODEL_*` settings of older relays do nothing;
+remove them and the key.
 
 ## Scaling
 
@@ -92,8 +88,8 @@ docker compose --profile redis up   # relay + Redis locally
 
 - `GET /health` returns `{"status":"ok",...}`.
 - `GET /metrics` returns aggregate counters (handles registered, messages routed,
-  hosted-model calls, rate-limit rejections, connected count). No handles or PII are
-  exposed, so it is safe to scrape.
+  rate-limit rejections, connected count). No handles or PII are exposed, so it is
+  safe to scrape.
 
 ## Pointing clients at your relay
 
